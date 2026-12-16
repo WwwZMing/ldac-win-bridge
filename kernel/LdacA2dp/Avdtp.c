@@ -1,10 +1,5 @@
 // ============================================================================
-//  Avdtp.c — AVDTP 信令收发 + SEP 能力解析 + 建流状态机
-// ============================================================================
-//  两处旧实现跟规范不符，这里都改掉了：
-//   1) 单包信令没有 2 字节长度字段（旧代码 buf[2..3] 塞长度，对端会把载荷解成垃圾）；
-//   2) 信号 ID 编号有两套说法（Discover=0x00 还是 0x01），改为运行时校准。
-//  另外旧代码把 Media Codec 首字节的高/低半字节读反了（media type 在高 4 位）。
+//  Avdtp.c — AVDTP 信令收发、SEP 能力解析与 RTP 封包
 // ============================================================================
 #include "Avdtp.h"
 
@@ -19,25 +14,11 @@ SigId(_In_ UCHAR Base)
 }
 
 // ------------------------------------------------- ACP：被动服务对端 ---
-//  实测：JieLi 方案耳机拨入 PSM 25 后会自己当 INT 发 Discover，我们只能当 ACP。
-//  之前两版都错在「一边等自己的响应、一边应答对端」——同一通道上并发提交两个
-//  BRB，是高 IRQL 下系统直接复位的高度嫌疑。这里改成纯串行：
-//      收一条命令 → 回一条响应 → 再收下一条
-//  自己不发请求，就不存在并发。
-//  实测（2026-11-03）：耳机拨进来发一条 Discover，我们按规范回 4 字节
-//  （`02 01 04 08` = SEID 1 / audio），然后就安静了；有时紧接着把通道丢掉
-//  （drops+1），有时留着不放。
-//  这里等 12s 不是随便写的：这台对端**回包能慢到 9 秒**，用 2.5s 判"它不说话"
-//  会把它的下一条命令（比如 GetCapabilities）直接判死，然后我们自己去驱动，
-//  等于把它的话打断。宁可多等。
+// 纯串行应答对端命令（收一条回一条，不在同一通道上并发提交 BRB）。
+// 首包短超时用于快速识别仅建通道不发 Discover 的对端；后续命令使用长超时等待。
 #define AVDTP_ACP_TIMEOUT_MS 12000
-//  对端拨入后的**第一枪**只等这么短：实测 UGREEN-BT505 这类 sink 会主动拨 PSM 25，
-//  但拨完一句话不说，等 source 先发 Discover（它只是先建通道，不是 INT）。
-//  真 INT 的耳机（JieLi 系）几百毫秒内就会发 Discover，不会误判。
-#define AVDTP_ACP_FIRST_TIMEOUT_MS 300   // 回连要快（原 800）
+#define AVDTP_ACP_FIRST_TIMEOUT_MS 300
 
-//  实现在文件后半段，ACP 循环要用（把耳机发来的原始字节记下来，
-//  否则「它到底还说不说话」只能靠猜）。
 static VOID
 DumpPkt(_In_reads_(Len) const UCHAR* P, _In_ ULONG Len);
 
@@ -84,8 +65,7 @@ AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res)
     drops0 = g_L2capDrops;
 
     while (guard++ < 64) {
-        //  对端拆链时 recv 会先卡满一个超时才报错，白等。indication 回调里
-        //  有断开计数，涨了就说明这条通道没了，立刻收工。
+        // indication 已报告断链则立即退出，避免空等超时
         if (g_L2capDrops != drops0) {
             if (g_LogFn)
                 g_LogFn("ACP: peer tore the channel down after %u msg(s)", guard - 1);
@@ -108,8 +88,7 @@ AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res)
             UCHAR mt  = (UCHAR)(hdr & 0x03);
             UCHAR tl  = (UCHAR)(hdr >> 4);
             UCHAR raw = (UCHAR)(pkt[1] & 0x3F);
-            //  对端用规范编号，我们内部常量 = Base + g_SigOff，查表要归一化；
-            //  回包时原样回 raw（之前没归一化，把 Discover 当成 GetCapabilities 回错过）
+            // 信号 ID 归一化后分派，回包原样回填 raw
             UCHAR sig = (UCHAR)((raw - g_SigOff) & 0x3F);
             ULONG o   = 0;
 
@@ -121,12 +100,7 @@ AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res)
 
             switch (sig) {
             case AVDTP_MSG_DISCOVER:
-                //  SEP info = 2 字节：
-                //    b0 = SEID<<2 | InUse<<1 | (低 2 位保留)
-                //    b1 = MediaType<<4 | TSEP<<3
-                //  我们是 SOURCE：MediaType=0(audio)、TSEP=0 -> b1 = 0x00。
-                //  （0x08 是 SINK。之前把耳机自己的 3 个 sink SEP 抄了过来，
-                //    等于告诉对端"我也是 sink"，它发现没有 source 就直接拆链。）
+                // SEP info（2B）：b0 = SEID<<2 | InUse<<1，b1 = MediaType(0=audio)<<4 | TSEP(0=SRC)<<3
                 out[o++] = (UCHAR)(1 << 2);                     // SEID 1
                 out[o++] = 0x00;                                // audio | SOURCE
                 Res->Discovered = TRUE;
@@ -134,8 +108,7 @@ AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res)
 
             case AVDTP_MSG_GET_CAPABILITIES:
             case AVDTP_MSG_GET_ALL_CAPS:
-                //  能力列表：Media Transport(01 00) + Media Codec(07 0A) + LDAC 参数。
-                //  注意 `01 00` 不是"SEID + 0x00"，它就是 Media Transport 元素。
+                // 能力列表：Media Transport(01 00) + Media Codec(07 0A, LDAC)
                 out[o++] = AVDTP_CAT_MEDIA_TRANSPORT; out[o++] = 0;
                 out[o++] = AVDTP_CAT_MEDIA_CODEC;     out[o++] = 10;
                 out[o++] = 0x00; out[o++] = 0xFF;
@@ -146,8 +119,7 @@ AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res)
                 break;
 
             case AVDTP_MSG_SET_CONFIGURATION:
-                //  命令载荷：ACP SEID、INT SEID，然后才是能力元素。
-                //  从 pkt+2 起解析会把两个 SEID 当成 capability，永远找不到 codec。
+                // 载荷布局：ACP SEID(1B) + INT SEID(1B) + 能力元素列表
                 if (got > 4) {
                     Res->IntSeid = (UCHAR)((pkt[3] >> 2) & 0x3F);
                     AvdtpParseConfigured(pkt + 4, got - 4, Res);
@@ -186,8 +158,7 @@ AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res)
 
             if (Res->Started) return STATUS_SUCCESS;
 
-            //  对端是 sink 时，Discover 之后它不会替 source 做 SetConfiguration；
-            //  它只是在"探源"。答完就把控制权交回上层，由 source 重开通道驱动。
+            // 应答完对端 Discover 后交回控制权，由本机作为 INT 驱动后续协商
             if (Res->Discovered && !Res->Configured) {
                 if (g_LogFn)
                     g_LogFn("ACP: discovery answered; peer is a sink, handing back to source");
@@ -198,11 +169,7 @@ AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res)
     return STATUS_IO_TIMEOUT;
 }
 
-// ---------------------------------------------------------------------------
-//  原始包 hex dump —— 信令对不上时，唯一能一眼看出「对端到底回了什么」的
-//  证据。上一轮 discover 失败就是因为内部日志被丢弃（g_LogFn=NULL），
-//  只剩一个孤零零的 -1，什么也推不出来。别猜，看字节。
-// ---------------------------------------------------------------------------
+// 打印收包前 16 字节十六进制摘要
 static VOID
 DumpPkt(_In_reads_(Len) const UCHAR* P, _In_ ULONG Len)
 {
@@ -222,24 +189,8 @@ DumpPkt(_In_reads_(Len) const UCHAR* P, _In_ ULONG Len)
     g_LogFn("AVDTP recv: len=%u dump=%s%s", Len, hex, (Len > 16) ? " .." : "");
 }
 
-//  【2026-11-03 实测，别调小】这台耳机（UGREEN-BT505）的 AVDTP 事务延迟
-//  固定在 **9 秒**左右 —— 用 3000ms/8000ms 等的时候，日志呈现的是"应答永远
-//  比当前事务晚一拍"：
-//      send tl=0 -> 8s 超时，然后 tl=0 的应答在 9s 才到（被我们当迟到包丢了）
-//      send tl=1 -> 它的应答要 ~18s
-//  按 TL 校验就会把这些应答全部当成"不是这条事务的"丢掉，看起来像对端死活不回。
-//  它其实回，只是慢得离谱。所以超时给到 20s 并且**只发一次**：
-//  重发只会让对端的应答队列更乱（实测 8s 版本第二次请求的应答直接落在超时之后）。
-//  AVDTP 规范给客户端的推荐超时本来就有 30s，对端慢是允许的。
-//  单次事务的读超时。UGREEN-BT505 实测每条应答稳定晚 ~5s，所以给 12s，
-//  并且**每笔事务自己等够**，不靠重试去捡漏（捡漏会让 SEID 和 caps 错位一拍）。
+// 信令事务默认超时与同 TL 催发（nudge）参数：每轮按墙上时间等待 250ms，最多 6 轮
 #define AVDTP_XACT_TIMEOUT_MS 12000
-
-//  同 TL 重发：每 2s 催一次，最多 6 轮（总计 12s）。
-//  这台 sink 不催不回，但一催就用**同一条事务**的 TL 回，所以重发不换 TL。
-//  每一轮"催 + 等"给 250ms 预算，最多催 6 轮（单条命令最坏 1.5 秒）。
-//  实测这台的应答在毫秒级，250ms 足够；原来写的 800ms 其实一天都没生效过
-//  （见下面 poll 循环里的说明）。
 #define AVDTP_NUDGE_WAIT_MS 250
 #define AVDTP_NUDGES        6
 
@@ -282,12 +233,7 @@ AvdtpXact(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Sig,
     st = BthL2capSend(Chan, buf, 2u + Len);
     if (!NT_SUCCESS(st)) return st;
 
-    //  ------------------------------------------------------------------
-    //  重发（nudge）循环：**TL 不变**，同一个事务反复催。
-    //  这台 sink 的应答稳定晚 ~5s，而且不催就不回；而"换新 TL 重开事务"会让
-    //  应答整体错位一拍（2026-11-05 实测：SEID 和 capabilities 对不上，LDAC SEP
-    //  被整个跳过）。同 TL 重发时迟到的应答仍然对得上号，不会错位。
-    //  ------------------------------------------------------------------
+    // 保持同一 Transaction Label 催发，确保迟到应答仍与当前事务匹配而不发生错位
     for (nudge = 0; nudge < AVDTP_NUDGES && !done; nudge++) {
         LONGLONG t0;
         LONGLONG budget;
@@ -315,13 +261,8 @@ AvdtpXact(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Sig,
                         g_LogFn("AVDTP recv fail: 0x%08X (sig=0x%02X tl=%u)", st, Sig, tl);
                     break;
                 }
-                //  ⚠ 这个 BT 栈的 ACL_TRANSFER IN 在"没有数据"时**立刻**返回
-                //  STATUS_IO_TIMEOUT，根本不 honor Timeout 字段（2026-11-09 实测：
-                //  连续 5 次 recv 全在 5 毫秒内返回）。所以原来那句
-                //  "while (!done && guard++ < 16)" 实际是在 5 毫秒里轮询 5 次就判死
-                //  —— 对端应答只要晚到 10ms 就必然被丢掉，表现就是"宿主机上第一次
-                //  Discover 全灭、紧接着第二次却通"。现在按**墙上时间**给预算，
-                //  两次之间真的睡一下（不能按次数算：内核相对延时会被 tick 放大）。
+                // 部分蓝牙栈在无数据时 ACL_TRANSFER IN 会立即返回 STATUS_IO_TIMEOUT，
+                // 因此按墙上时间（KeQueryInterruptTime）控制预算并辅以 10ms 轮询睡眠。
                 if ((LONGLONG)KeQueryInterruptTime() - t0 >= budget) break;
                 KeDelayExecutionThread(KernelMode, FALSE, &poll);
                 continue;
@@ -337,23 +278,13 @@ AvdtpXact(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Sig,
         if (pt == AVDTP_PKT_SINGLE) {
             if (got < 2) return STATUS_DATA_ERROR;
 
-            //  对端发来的命令不在这里回应——并发提交 BRB 风险太高。
-            //  走 ACP 的场合由 AvdtpServeAcp 串行处理；这里只丢弃继续等自己的响应。
+            // 事务模式下不并发应答对端命令，直接丢弃继续等待本事务响应
             if (mt == AVDTP_MT_CMD) {
                 if (g_LogFn) g_LogFn("AVDTP: peer CMD sig=0x%02X dropped (xact mode)", pkt[1] & 0x3F);
                 continue;
             }
 
-            //  TL 不匹配有两种情况：
-            //   a) 真的是更早事务的迟到应答 —— 对端（UGREEN-BT505 实测）会慢
-            //      5s 以上才回，重试期间上一轮的应答刚好到达；
-            //   b) 对端就爱用旧 TL 回（不规范实现）。
-            //  两种情况下**信号 ID 对得上**就说明它答的是我们这类请求，Discover
-            //  这类幂等请求直接收下即可；只有信号也不同才是真的无关报文。
-            //  实测：3 次重试全被当成 stale 丢掉，最后报"对端不回"，其实每轮都答了。
-            //  **严格按 TL 匹配**。有了"同 TL 重发"之后，对端迟到的应答会带着
-            //  当前 TL 回来，所以 TL 不同的必定是上一条事务的残余应答 —— 收下就会
-            //  让 SEID 与 capabilities 整体错位（实测会跳过带 LDAC 的 SEID 3）。
+            // 严格按 Transaction Label 匹配响应，丢弃旧事务残余包以防 SEID 与能力错位
             if (rtl != tl) {
                 if (g_LogFn)
                     g_LogFn("AVDTP: stale response sig=0x%02X tl=%u (waiting %u) dropped",
@@ -408,11 +339,7 @@ AvdtpXact(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Sig,
 }
 
 // ------------------------------------------------------------ 信号 ID 校准 ---
-//  AVDTP 1.3 Table 8.19：Discover = 0x01（0x00 是 RESERVED）。
-//  旧实现「两个编号都试一遍」，退到偏移 -1 时发出去的正是 **0x00 这个保留值**。
-//  那很危险：对端收到不认识的信号通常不会断 L2CAP，只是静默丢弃、顺手可能把
-//  这次会话标成异常 —— 表现是"之后我发什么都不理我"，而我们却会误判成传输问题。
-//  所以这里只按规范值走一次，把「等对端就绪」交给 AvdtpDiscover 的时间退避重试。
+// 按 AVDTP 1.3 规范信号基址（Discover = 0x01）验证信令通道
 LONG
 AvdtpCalibrate(_In_ PBTH_L2CAP_CHAN Chan)
 {
@@ -499,12 +426,7 @@ AvdtpParseSep(_Inout_ PAVDTP_SEP Sep, _In_reads_(Len) const UCHAR* Body, _In_ UL
             ULONG after = 4;
 
             Sep->HasCodec  = TRUE;
-            //  Media Codec 能力元素里，Media Type 和 Codec Type 各占一个字节：
-            //    00 ff 2d 01 00 00 aa 00 3c 07
-            //    │  │  └ vendor ┘ └codec┘ └spec┘
-            //    │  └ codec type 0xFF = non-A2DP (vendor codec)
-            //    └ media type 0x00 = audio
-            //  老写法把它们当同一字节的高低半字节，会把 LDAC 误认成 SBC（codec 0x00）。
+            // Media Codec 载荷：[0]=MediaType(0=audio)，[1]=CodecType(0xFF=vendor)，后续为 Vendor/Codec/Spec
             Sep->MediaType = v[0];
             Sep->CodecType = v[1];
             Sep->VendorId  = 0;
@@ -560,16 +482,7 @@ AvdtpParseSep(_Inout_ PAVDTP_SEP Sep, _In_reads_(Len) const UCHAR* Body, _In_ UL
 }
 
 // --------------------------------------------------------------- DISCOVER ---
-//  带时间退避的重试，次数和间隔都刻意保守（总时长 < 15s）。
-//
-//  为什么必须重试：耳机刚建好 ACL 的头几百毫秒到几秒里，它的 AVDTP 常常还没就绪
-//  （它自己在忙 AVRCP / 角色切换 / 内部状态机）。这时候收到的 Discover 会被
-//  **静默丢弃** —— 不回报错、也不断链，就是不理。btha2dp 那边是先做 SDP、再连
-//  AVRCP，才轮到 A2DP 信令，天生"晚"，所以同一个 00 01 它发必答；
-//  我们建好通道立刻发，就一次都问不出来。这条差异是 2026-11-03 定性的。
-//  实测 UGREEN-BT505：每条 AVDTP 应答稳定晚 ~5s 才到（不是丢包）。
-//  所以 Discover 只发一次、等够 12s —— 重试只会让应答错位一拍，
-//  把 SEID 和 capabilities 对错（2026-11-05 实测：靠"下一笔捡漏"会漏掉 LDAC SEP）。
+// 单次 Discover 事务并留足等待预算，避免多事务重发导致后续能力应答错位
 #define AVDTP_DISCOVER_TRIES 1
 #define AVDTP_DISCOVER_TRY_TIMEOUT_MS 12000
 
@@ -587,7 +500,7 @@ AvdtpDiscover(_In_ PBTH_L2CAP_CHAN Chan,
     *Count = 0;
     RtlZeroMemory(&r, sizeof(r));
 
-    //  常量已按规范对齐；这里顺手把可能残留的偏移清掉（Discover 只能是 0x01）。
+    // 未校准前重置信号偏移与事务号
     if (!g_SigKnown) {
         g_SigOff = 0;
         g_Tl     = 0;
@@ -595,7 +508,6 @@ AvdtpDiscover(_In_ PBTH_L2CAP_CHAN Chan,
 
     gap.QuadPart = -1500000LL;              // 相对 1.5s
 
-    //  每轮只等 5s：3 轮 + 2 次 1.5s 间隔 = 18s，仍在原来 20s 的预算内。
     savedTimeout = g_XactTimeoutMs;
     g_XactTimeoutMs = AVDTP_DISCOVER_TRY_TIMEOUT_MS;
 
@@ -627,8 +539,7 @@ AvdtpDiscover(_In_ PBTH_L2CAP_CHAN Chan,
         RtlZeroMemory(&Seps[n], sizeof(AVDTP_SEP));
         Seps[n].Seid  = (UCHAR)(r.Body[i] >> 2);
         Seps[n].InUse = (BOOLEAN)((r.Body[i] >> 1) & 0x01);
-        //  第二字节 bit3 才是 TSEP（1=SNK）；之前 &0x03 取，0x08 永远算成 0，
-        //  日志里才会一直是"全是 SRC"。
+        // 第二字节 bit3 为 TSEP（0=SRC，1=SNK）
         Seps[n].Tsep  = (UCHAR)((r.Body[i + 1] >> 3) & 0x01);
         if (g_LogFn) {
             g_LogFn("SEP seid=%u %s inUse=%u",
@@ -644,9 +555,7 @@ AvdtpDiscover(_In_ PBTH_L2CAP_CHAN Chan,
 }
 
 // ---------------------------------------------------- GET_CAPABILITIES ---
-//  上一笔 GetCapabilities 的结果。这台 sink 会**重复回上一条请求的应答**
-//  （nudge 重发引起），于是 SEID 2 常被塞进 SEID 1 的 SBC 能力，整体错位，
-//  真正带 LDAC 的 SEID 3 永远问不到。判据：内容与上一笔完全相同 = 这是重复包。
+// 缓存上一笔 GetCapabilities 载荷；若同 TL 催发导致对端重复回传上一 SEP 能力则重试
 static UCHAR g_LastCaps[AVDTP_MAX_CAPS];
 static ULONG g_LastCapsLen;
 
@@ -679,10 +588,7 @@ AvdtpGetCapabilities(_In_ PBTH_L2CAP_CHAN Chan, _Inout_ PAVDTP_SEP Sep)
         g_LastCapsLen = r.Len;
     }
 
-    //  GetCapabilities Response 的载荷就是能力元素列表本身，**没有** ACP SEID。
-    //  之前把开头的 `01 00`（Media Transport，cat=0x01 len=0）当成
-    //  "SEID 1 + 0x00" 跳过：Media Transport 丢了、Caps 从 0x07 开始，
-    //  后面 SetConfiguration 回放的能力元素少一项，对端可能直接拒绝。
+    // GetCapabilities 响应体直接为能力元素列表（不含 ACP SEID）
     AvdtpParseSep(Sep, r.Body, r.Len);
     return STATUS_SUCCESS;
 }
@@ -739,9 +645,7 @@ AvdtpSetConfiguration(_In_ PBTH_L2CAP_CHAN Chan, _In_ const PAVDTP_SEP Sep,
 }
 
 // ------------------------------------------------- SBC SET_CONFIGURATION ---
-//  对照实验用：把 ACP 的 SBC SEP 配成本机定的参数（48k / joint stereo /
-//  16 blocks / 8 subbands / loudness / bitpool 2..38）。SBC 的 codec specific
-//  4 个字节必须逐字段填死，不能像 LDAC 那样回放对端 caps（那是"支持哪些"的位图）。
+// 按指定频率/声道/bitpool 组装 SBC 配置（16 blocks / 8 subbands / Loudness）
 NTSTATUS
 AvdtpSetSbcConfiguration(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR AcpSeid, _In_ UCHAR IntSeid,
                          _In_ UCHAR FreqNibble, _In_ UCHAR ModeNibble,
@@ -772,12 +676,8 @@ AvdtpSetSbcConfiguration(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR AcpSeid, _In_ UCH
 }
 
 // ------------------------------------------------- AAC SET_CONFIGURATION ---
-//  字段来源（权威）：third_party 之外的 AOSP 头 a2dp_aac_constants.h。
-//  注意第 3/4 字节不是「一个 16 位大端掩码」，而是**按位分摊**：
-//    Octet1 bit0..7 = 44100/32000/24000/22050/16000/12000/11025/8000
-//    Octet2 bit7..4 = 48000/64000/88200/96000，bit3..2 = 声道，bit1..0 = RFA
-//  实测这台 sink：80 01 8C 82 00 00 = MPEG-2 LC / 44.1k+48k / mono+stereo /
-//  VBR 支持 / 128 kbps(0x020000)。配置时每项只留一个比特。
+// AAC codec specific（8B）：[2]ObjectType，[3]SfLow(8k..44.1k)，
+// [4]SfHigh(48k..96k)|ChMode，[5..7]VBR|23b BitRate；各项配置均须为单比特。
 NTSTATUS
 AvdtpSetAacConfiguration(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR AcpSeid, _In_ UCHAR IntSeid,
                          _In_ UCHAR ObjType, _In_ UCHAR SfLow, _In_ UCHAR SfHigh,
@@ -835,7 +735,7 @@ AvdtpStart(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Seid)
 }
 
 // ===========================================================================
-//  媒体传输（PSM 33）：RTP 头 + LDAC 帧
+//  媒体传输：RTP 头 + 编码帧
 // ===========================================================================
 static VOID
 PutBe16(_Out_writes_(2) UCHAR* p, _In_ USHORT v)

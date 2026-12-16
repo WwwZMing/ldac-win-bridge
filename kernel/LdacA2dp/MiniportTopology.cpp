@@ -1,21 +1,13 @@
 // ============================================================================
-//  MiniportTopology.cpp - 最小拓扑 miniport
+//  MiniportTopology.cpp - 最小直通拓扑 miniport
 // ============================================================================
-//  作用：让音频端点在「声音」面板里成立。PortCls 要求 render 设备有一个
-//  Topology 子设备，并通过 PcRegisterPhysicalConnection 与 Wave 子设备连起来。
-//
-//  这里给 2 个桥接引脚（in from wave / out to speaker），0 个节点 —— 纯直通。
-//  桥接引脚的三条规矩（对照 sysvad/EndpointsCommon/speakertoptable.h）：
-//    1) KSPIN_COMMUNICATION_NONE（不是 BRIDGE/SINK/SOURCE）
-//    2) 数据范围是 ANALOG + SPECIFIER_NONE 的 KSDATARANGE，不是 PCM
-//    3) 面向设备那个引脚 Category 必须是 KSNODETYPE_SPEAKER
-//       —— AudioEndpointBuilder 靠它判断「这个桥接引脚代表一个扬声器端点」
+//  声明 2 个桥接引脚（pin 0 接 Wave，pin 1 为 KSNODETYPE_SPEAKER 对外扬声器）
+//  及直通连接，均使用 KSPIN_COMMUNICATION_NONE 与 ANALOG 数据范围。
 // ============================================================================
 #include "LdacKs.h"
 #include <ksmedia.h>     // KSPROPSETID_Jack / KSJACK_DESCRIPTION
 
-//  本地 GUID 常量：不依赖 ks.lib 导出符号，取地址也安全
-//  （STATIC_XXX 是裸值列表，必须自己补花括号才成为一个 GUID 对象）
+// 本地 GUID 常量（STATIC_XXX 为裸值列表，加花括号构造静态对象避免依赖 ks.lib）
 static const GUID g_GuidCatAudio    = { STATIC_KSCATEGORY_AUDIO };
 static const GUID g_GuidCatTopology = { STATIC_KSCATEGORY_TOPOLOGY };
 static const GUID g_GuidNodeSpeaker = { STATIC_KSNODETYPE_SPEAKER };
@@ -77,27 +69,19 @@ static const GUID g_TopoCategories[] = {
 };
 
 // ---------------------------------------------------------------------------
-//  插孔在位状态（KSPROPERTY_JACK_DESCRIPTION.IsConnected）
+//  插孔在位属性（KSPROPERTY_JACK_DESCRIPTION）：挂在对外扬声器桥接引脚 pin 1，
+//  返回链路状态 LdacKsIsLinkPresent()。
 // ---------------------------------------------------------------------------
-//  Windows 表达"设备还在、但链路不在了"的标准方式是 jack presence，
-//  不是注销子设备。注销子设备会撞 PortCls 的 filter 创建路径（0x3B，
-//  详见 docs/lifecycle-audit.md）；而回答一个属性查询不会跟任何人抢资源。
-//
-//  为什么挂在 pin 1：我们的拓扑只有两个桥接引脚，
-//    pin 0 = 从 Wave 接过来（KSPIN_TOPO_WAVEOUT_SOURCE）
-//    pin 1 = 对外扬声器（KSNODETYPE_SPEAKER，AudioEndpointBuilder 认的就是它）
-//  jack 描述属于"对外的那个插孔"，所以只有 pin 1 有。
-static LONG g_LastJackQuery = -1;   // 只在状态变化时打一条日志，避免刷屏
+static LONG g_LastJackQuery = -1;   // 状态变化时才记录日志
 
-//  KSPROPERTY_JACK_DESCRIPTION 的标准应答形态：
-//    KSMULTIPLE_ITEM{ Size, Count=1 } + KSJACK_DESCRIPTION[Count]
+// 应答布局：KSMULTIPLE_ITEM(Count=1) + KSJACK_DESCRIPTION
 static NTSTATUS
 PropertyHandler_JackDescription(_In_ PPCPROPERTY_REQUEST Request)
 {
     ULONG cbNeeded = sizeof(KSMULTIPLE_ITEM) + sizeof(KSJACK_DESCRIPTION);
     ULONG pinId;
 
-    //  只有 pin 1（扬声器桥）有插孔
+    // 仅 pin 1（扬声器桥接引脚）支持插孔描述
     if (Request->Instance == NULL || Request->InstanceSize < sizeof(ULONG)) {
         return STATUS_INVALID_PARAMETER;
     }

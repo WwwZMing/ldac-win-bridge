@@ -1,14 +1,11 @@
 // ============================================================================
-//  Log.c — 内核日志：DbgPrint + 追加写 \SystemRoot\Temp\ldac-probe.log
-//  内核没有 CRT：ntstrsafe 的 *Printf* 会解析到 UCRT 的 __stdio_common_vsprintf
-//  导致 LNK2019，所以这里自带一个最小格式化器（%s %c %d %u %x %X，支持宽度/补零）。
+//  Log.c - 内核日志（DbgPrint + 追加写入 C:\Users\Public\ldac-probe.log）
+//  内置轻量格式化器（%s %c %p %d %u %x %X），避免内核依赖 UCRT 符号。
 // ============================================================================
 #include "Log.h"
-#include <stdarg.h>     // 内核里没人帮你带 va_list
+#include <stdarg.h>
 
-//  日志落 C:\Users\Public：之前写 \SystemRoot\Temp 属于 Windows\Temp，
-//  ACL 只给管理员，非提权读不了（实测 Test-Path 直接被拒）。
-//  Public 目录创建的普通文件默认对 Users 可读，省掉每轮迭代都要提权看日志。
+// 写入 Public 目录，便于非提权进程直接读取日志
 #define LOG_PATH L"\\??\\C:\\Users\\Public\\ldac-probe.log"
 
 static SIZE_T
@@ -56,11 +53,7 @@ KFormat(_Out_writes_(cap) PCHAR buf, _In_ SIZE_T cap, _In_ PCSTR fmt, _In_ va_li
         if (*fmt == '0') { zeroPad = TRUE; fmt++; }
         while (*fmt >= '0' && *fmt <= '9') { width = width * 10 + (ULONG)(*fmt - '0'); fmt++; }
 
-        //  长度修饰符必须真正记账，不能跳过了事。
-        //  之前在这里直接 fmt++ 把 l/z/I 扔掉，结果 %p 落进 default 只打印
-        //  一个 'p' 而且**不消费参数**，后面每个 %X 都把指针当状态码读 ——
-        //  "attach -> 0x845C9080" 打的其实是 PDO 地址，不是 NTSTATUS。
-        //  x64 上 long/long long/size_t/指针全是 8 字节。
+        // 解析长度修饰符（x64 下 long/long long/size_t/指针按 64 位读取参数）
         for (;;) {
             if (*fmt == 'l') { big64 = TRUE; fmt++; if (*fmt == 'l') fmt++; }
             else if (*fmt == 'z' || *fmt == 'I' || *fmt == 'j' || *fmt == 't') { big64 = TRUE; fmt++; }
@@ -79,8 +72,7 @@ KFormat(_Out_writes_(cap) PCHAR buf, _In_ SIZE_T cap, _In_ PCSTR fmt, _In_ va_li
             if (p < end) *p++ = (CHAR)va_arg(ap, int);
             break;
         case 'p': {
-            //  指针按 16 位十六进制打，内核指针高位是 0xFFFF，截断成 8 位
-            //  会和合法的 NTSTATUS 撞脸（两者都是 0x8xxxxxxx）
+            // 按 16 位十六进制输出完整 64 位内核指针
             ULONG_PTR v = (ULONG_PTR)va_arg(ap, PVOID);
             KPutNum(&p, end, v, 16, TRUE, 16, TRUE);
             break;
@@ -129,7 +121,7 @@ ProbeMark(_In_ PCSTR tag)
     IO_STATUS_BLOCK   iosb;
     HANDLE            h = NULL;
 
-    //  同 ProbeLog：DPC / 高 IRQL 下不能建文件。
+    // ZwCreateFile 要求 PASSIVE_LEVEL，高 IRQL 仅输出 DbgPrint
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         DbgPrint("[ldac-mark!] %s\n", tag);
         return;
@@ -143,8 +135,7 @@ ProbeMark(_In_ PCSTR tag)
     RtlInitUnicodeString(&us, path);
     InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 
-    //  FILE_OVERWRITE_IF so a repeat run does not fail on an existing marker.
-    //  The body text is a bonus: even if it is lost, the file name survives.
+    // 覆盖已有标记文件并直写落盘
     if (NT_SUCCESS(ZwCreateFile(&h,
                                 FILE_WRITE_DATA | SYNCHRONIZE,
                                 &oa, &iosb, NULL,
@@ -159,9 +150,7 @@ ProbeMark(_In_ PCSTR tag)
     DbgPrint("[ldac-mark] %s\n", tag);
 }
 
-//  时间基准：DriverEntry 后第一次写日志的时刻。
-//  每行前缀 "[秒.毫秒] "，用来量"从设备连上到出声音"每一段的耗时 ——
-//  之前只有事件顺序没有时间，延迟只能靠猜。
+// 首次日志时刻基准，用于输出相对时间戳 "[秒.毫秒] "
 static volatile LONGLONG g_LogT0 = 0;
 
 VOID
@@ -190,14 +179,8 @@ ProbeLog(_In_ PCSTR fmt, ...)
     KFormat(p, (SIZE_T)(bend - p), fmt, ap);
     va_end(ap);
 
-    //  !!! 这是本驱动最危险的一处调用点 !!!
-    //
-    //  IMiniportWaveRTStream::GetPosition 允许被 PortCls 在 DISPATCH_LEVEL
-    //  调用，SetState 也可能在提升后的 IRQL 上进来。而下面用到的
-    //  ZwCreateFile / ZwWriteFile / ZwClose 全部要求 PASSIVE_LEVEL ——
-    //  在 DISPATCH 上走文件系统会直接 bugcheck（本机已实测到 0x7E 与 0x1C6）。
-    //
-    //  DbgPrint 本身在任何 IRQL 都安全，所以高 IRQL 时只落调试输出。
+    // Zw* 文件 I/O 严格要求 PASSIVE_LEVEL（GetPosition/SetState 可能在 DISPATCH_LEVEL 调用）；
+    // 高 IRQL 下仅走 DbgPrint。
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         DbgPrint("[ldac!] %s\n", body);
         return;
@@ -213,31 +196,49 @@ ProbeLog(_In_ PCSTR fmt, ...)
     RtlInitUnicodeString(&path, LOG_PATH);
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 
-    //  FILE_WRITE_THROUGH is not optional here. Without it ZwWriteFile only
-    //  fills the file system cache, and a bugcheck loses every line written in
-    //  the last few hundred milliseconds - which is exactly the window we care
-    //  about. That is why the 17:49 crash produced an empty log even though
-    //  ProbeLog runs twice before KsAudioCreate.
-    if (NT_SUCCESS(ZwCreateFile(&h,
-                                FILE_APPEND_DATA | SYNCHRONIZE,
-                                &oa, &iosb, NULL,
-                                FILE_ATTRIBUTE_NORMAL,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                FILE_OPEN_IF,
-                                FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH,
-                                NULL, 0))) {
-        //  \r\n 直接补在 body 尾部。原来是 body[600] + line[640] 两份拷贝，
-        //  单个 ProbeLog 吃掉 1.2 KB 内核栈，这里压到 512 字节。
-        n = KStrLen(body);
-        if (n > sizeof(body) - 3) n = sizeof(body) - 3;
-        body[n++] = '\r';
-        body[n++] = '\n';
-        body[n]   = ANSI_NULL;
-        ZwWriteFile(h, NULL, NULL, NULL, &iosb, body, (ULONG)n, NULL, NULL);
-        //  ZwFlushBuffersFile is not declared by ntddk.h (and C4013 makes it an
-        //  undeclared-returns-int call), so we rely on FILE_WRITE_THROUGH alone.
-        //  With FILE_SYNCHRONOUS_IO_NONALERT that makes the write go straight
-        //  through to the volume instead of sitting in the cache.
-        ZwClose(h);
+    // 每 128 次写入检查文件大小，超过 4 MB 时截断重开
+    {
+        static volatile LONG s_LogWrites = 0;
+        ULONG disp = FILE_OPEN_IF;
+        ACCESS_MASK access = FILE_APPEND_DATA | SYNCHRONIZE;
+
+        if ((InterlockedIncrement(&s_LogWrites) & 127) == 1) {
+            HANDLE hChk = NULL;
+            if (NT_SUCCESS(ZwCreateFile(&hChk,
+                                        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                        &oa, &iosb, NULL,
+                                        FILE_ATTRIBUTE_NORMAL,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        FILE_OPEN,
+                                        FILE_SYNCHRONOUS_IO_NONALERT,
+                                        NULL, 0))) {
+                FILE_STANDARD_INFORMATION fsi;
+                if (NT_SUCCESS(ZwQueryInformationFile(hChk, &iosb, &fsi, sizeof(fsi),
+                                                      FileStandardInformation)) &&
+                    fsi.EndOfFile.QuadPart >= (4LL * 1024LL * 1024LL)) {
+                    disp = FILE_OVERWRITE_IF;
+                    access = FILE_WRITE_DATA | SYNCHRONIZE;
+                }
+                ZwClose(hChk);
+            }
+        }
+
+        if (NT_SUCCESS(ZwCreateFile(&h,
+                                    access,
+                                    &oa, &iosb, NULL,
+                                    FILE_ATTRIBUTE_NORMAL,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    disp,
+                                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH,
+                                    NULL, 0))) {
+            // 直接在栈缓冲尾部追加 CRLF，控制内核栈占用
+            n = KStrLen(body);
+            if (n > sizeof(body) - 3) n = sizeof(body) - 3;
+            body[n++] = '\r';
+            body[n++] = '\n';
+            body[n]   = ANSI_NULL;
+            ZwWriteFile(h, NULL, NULL, NULL, &iosb, body, (ULONG)n, NULL, NULL);
+            ZwClose(h);
+        }
     }
 }

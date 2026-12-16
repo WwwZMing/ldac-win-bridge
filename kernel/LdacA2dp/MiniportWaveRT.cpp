@@ -1,23 +1,14 @@
 // ============================================================================
-//  MiniportWaveRT.cpp - WaveRT render miniport
+//  MiniportWaveRT.cpp - WaveRT 渲染 miniport
 // ============================================================================
-//  只描述 filter/pin/node/connection，工厂由 PortCls 创建（不自己建 KS 工厂）。
-//
-//  render 端点必须有 **两个** 引脚（这条踩过坑）：
-//    pin 0  流引脚：音频引擎把 PCM 写进来（DATAFLOW_IN / SINK）
-//    pin 1  桥接引脚：和设备侧拓扑相连（DATAFLOW_OUT / NONE，ANALOG 范围）
-//  只有流引脚时，AudioEndpointBuilder 拿不到「设备侧」桥接引脚，
-//  GetMixFormat 返回 AUDCLNT_E_UNSUPPORTED_FORMAT，播放直接失败，
-//  而且整个过程根本不会调用到 miniport。
+//  Render filter 必须同时声明两个引脚：
+//    pin 0 流引脚（DATAFLOW_IN / SINK）接收音频引擎写入的 PCM；
+//    pin 1 桥接引脚（DATAFLOW_OUT / NONE / ANALOG）连接 Topology 子设备。
+//  缺少桥接引脚会导致 AudioEndpointBuilder 无法构建端点格式。
 // ============================================================================
 #include "LdacKs.h"
 
-// ---------------------------------------------------------------------------
-//  支持格式：PCM 16bit / IEEE float 32bit，2 声道，44.1k ~ 96k
-//
-//  Windows 共享模式的混音格式通常是 32-bit float；只声明 16bit PCM
-//  会让 WASAPI 初始化走窄路径甚至失败，所以两种都列。
-// ---------------------------------------------------------------------------
+// 支持 2 声道 44.1k~96k 的 16-bit PCM 与 32-bit IEEE Float（覆盖共享模式混音格式）
 static KSDATARANGE_AUDIO g_WaveRanges[] = {
     {
         { sizeof(KSDATARANGE_AUDIO), 0, 0, 0,
@@ -44,7 +35,7 @@ static PKSDATARANGE g_WaveRangePtrs[] = {
     (PKSDATARANGE)&g_WaveRanges[1]
 };
 
-//  桥接引脚用模拟范围（同 sysvad 的 SpeakerPinDataRangesBridge）
+// 桥接引脚使用模拟数据范围
 static KSDATARANGE g_WaveBridgeRange = {
     sizeof(KSDATARANGE),
     0,
@@ -94,13 +85,8 @@ static PCPIN_DESCRIPTOR g_WavePins[] = {
     }
 };
 
-// ---------------------------------------------------------------------------
-//  KSPROPERTY_PIN_PROPOSEDATAFORMAT 必须实现
-//
-//  音频引擎通过它把「设备格式」下发。没有这个 handler，引擎 SetProperty 失败，
-//  端点永远没有可用格式，GetMixFormat 返回 AUDCLNT_E_UNSUPPORTED_FORMAT，
-//  而且 miniport 的 DataRangeIntersection / NewStream 一次都不会被调用。
-// ---------------------------------------------------------------------------
+// 必须实现 KSPROPERTY_PIN_PROPOSEDATAFORMAT：音频引擎依赖该属性下发设备格式，
+// 缺失时端点无有效混音格式（AUDCLNT_E_UNSUPPORTED_FORMAT）且不会调用 NewStream。
 static NTSTATUS
 WaveFilterPropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
 
@@ -123,7 +109,7 @@ static PCPROPERTY_ITEM g_WaveFilterProperties[] = {
 
 DEFINE_PCAUTOMATION_TABLE_PROP(AutomationWaveFilter, g_WaveFilterProperties);
 
-//  DAC 节点：pin0 -> node0(引脚1) -> node0(引脚0) -> pin1
+// 拓扑链路：pin0 -> DAC(node0) -> pin1
 static PCNODE_DESCRIPTOR g_WaveNodes[] = {
     {
         0,                          // Flags
@@ -162,7 +148,7 @@ WaveFilterPropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest)
 
     const GUID* set = PropertyRequest->PropertyItem->Set;
 
-    //  BASICSUPPORT 统一回 GET|SET
+    // BASICSUPPORT 返回支持 GET | SET
     if ((PropertyRequest->Verb & KSPROPERTY_TYPE_BASICSUPPORT) != 0) {
         if (PropertyRequest->Value == NULL ||
             PropertyRequest->ValueSize < sizeof(ULONG)) {
@@ -234,14 +220,29 @@ private:
     PBYTE              m_Buffer;
     ULONG              m_BufferSize;
     KSSTATE            m_State;
-    ULONGLONG          m_RunStart;      // 100ns
+    LARGE_INTEGER      m_RunStartQpc;   // KeQueryPerformanceCounter 起点
+    LARGE_INTEGER      m_Qpf;           // 性能计数器频率
+    ULONGLONG          m_AccumBytes;    // PAUSE 期间保留的累计字节（仅 STOP 归零）
     ULONG              m_BytesPerSec;
+    ULONG              m_BlockAlign;
 
     ULONG              m_Channels;
     ULONG              m_SampleRate;
     ULONG              m_BitsPerSample;
     BOOLEAN            m_IsFloat;
     BOOLEAN            m_MonitorOn;
+
+    ULONGLONG ElapsedBytesLocked() const
+    {
+        if (m_Qpf.QuadPart <= 0) return 0;
+        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
+        if (now.QuadPart <= m_RunStartQpc.QuadPart) return 0;
+        ULONGLONG delta = (ULONGLONG)(now.QuadPart - m_RunStartQpc.QuadPart);
+        ULONGLONG freq  = (ULONGLONG)m_Qpf.QuadPart;
+        ULONGLONG secs  = delta / freq;
+        ULONGLONG rem   = delta % freq;
+        return secs * m_BytesPerSec + (rem * m_BytesPerSec) / freq;
+    }
 
 public:
     DECLARE_STD_UNKNOWN_NODEL();
@@ -256,21 +257,23 @@ public:
           m_Buffer(NULL),
           m_BufferSize(0),
           m_State(KSSTATE_STOP),
-          m_RunStart(0),
+          m_AccumBytes(0),
           m_BytesPerSec(48000 * 4),
+          m_BlockAlign(4),
           m_Channels(2),
           m_SampleRate(48000),
           m_BitsPerSample(16),
           m_IsFloat(FALSE),
           m_MonitorOn(FALSE)
     {
+        m_RunStartQpc.QuadPart = 0;
+        m_Qpf.QuadPart = 0;
         KeInitializeSpinLock(&m_Lock);
     }
 
     ~CMiniportWaveRTStream()
     {
-        //  兜底：正常路径上 FreeAudioBuffer 已经停过观察线程。
-        //  只在 PASSIVE 停 —— 停线程要 KeWaitForSingleObject，DPC 里等会死锁。
+        // 兜底停止观察线程；KeWaitForSingleObject 仅允许在 PASSIVE_LEVEL 调用
         if (m_MonitorOn && KeGetCurrentIrql() == PASSIVE_LEVEL) {
             LdacPcmStop();
             m_MonitorOn = FALSE;
@@ -313,8 +316,7 @@ CMiniportWaveRTStream::ApplyFormat(_In_ PKSDATAFORMAT DataFormat)
         return STATUS_INVALID_PARAMETER;
     }
 
-    //  共享模式混音格式常是 WAVE_FORMAT_EXTENSIBLE(0xFFFE)，
-    //  真正的采样类型在 SubFormat GUID 里，wFormatTag 本身看不出是否 float。
+    // WAVE_FORMAT_EXTENSIBLE 的实际采样格式需检查 SubFormat GUID
     BOOLEAN isFloat = FALSE;
 
     if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
@@ -330,6 +332,7 @@ CMiniportWaveRTStream::ApplyFormat(_In_ PKSDATAFORMAT DataFormat)
     m_SampleRate    = wf->nSamplesPerSec;
     m_BitsPerSample = wf->wBitsPerSample;
     m_IsFloat       = isFloat;
+    m_BlockAlign    = wf->nBlockAlign;
     m_BytesPerSec   = wf->nSamplesPerSec * wf->nBlockAlign;
 
     ProbeLog("stream: SetFormat %uch %luhz %ubit tag=%04X float=%u blockAlign=%u",
@@ -341,15 +344,20 @@ CMiniportWaveRTStream::ApplyFormat(_In_ PKSDATAFORMAT DataFormat)
 STDMETHODIMP
 CMiniportWaveRTStream::SetState(_In_ KSSTATE State)
 {
-    KIRQL     irql;
-    ULONGLONG runStart = 0;
+    KIRQL irql;
 
     KeAcquireSpinLock(&m_Lock, &irql);
-    m_State = State;
-    if (State == KSSTATE_RUN) {
-        m_RunStart = KeQueryInterruptTime();
-        runStart   = m_RunStart;
+    // WaveRT 位置语义：RUN -> PAUSE 冻结累计字节，PAUSE -> RUN 续接，仅 STOP 归零
+    if (m_State == KSSTATE_RUN && State != KSSTATE_RUN) {
+        m_AccumBytes += ElapsedBytesLocked();
     }
+    if (State == KSSTATE_STOP) {
+        m_AccumBytes = 0;
+        m_RunStartQpc.QuadPart = 0;
+    } else if (State == KSSTATE_RUN && m_State != KSSTATE_RUN) {
+        m_RunStartQpc = KeQueryPerformanceCounter(&m_Qpf);
+    }
+    m_State = State;
     KeReleaseSpinLock(&m_Lock, irql);
 
     ProbeLog("stream: SetState -> %d", State);
@@ -366,14 +374,17 @@ CMiniportWaveRTStream::GetPosition(_Out_ PKSAUDIO_POSITION Position)
         return STATUS_INVALID_PARAMETER;
     }
 
-    //  这里可能在 DISPATCH_LEVEL 被调用（PortCls 的 DPC 取播放位置）。
-    //  所以只做纯算术 + 无锁计数，绝不写日志、绝不在锁外碰 m_Buffer
-    //  （FreeAudioBuffer 可能已经把 MDL 解映射了）。
+    // GetPosition 可能在 DISPATCH_LEVEL 被 DPC 调用；KeQueryPerformanceCounter 全 IRQL 安全
     KeAcquireSpinLock(&m_Lock, &irql);
-    if (m_State == KSSTATE_RUN && m_BufferSize != 0) {
-        ULONGLONG elapsed = KeQueryInterruptTime() - m_RunStart;   // 100ns
-        ULONGLONG bytes   = elapsed * m_BytesPerSec / 10000000ULL;
-        pos = (ULONG)(bytes % m_BufferSize);
+    if (m_BufferSize != 0) {
+        ULONGLONG total = m_AccumBytes;
+        if (m_State == KSSTATE_RUN) {
+            total += ElapsedBytesLocked();
+        }
+        pos = (ULONG)(total % m_BufferSize);
+        if (m_BlockAlign > 0) {
+            pos -= pos % m_BlockAlign;
+        }
     }
     KeReleaseSpinLock(&m_Lock, irql);
 
@@ -399,17 +410,13 @@ CMiniportWaveRTStream::AllocateAudioBuffer(
         return STATUS_UNSUCCESSFUL;     // 只分配一次
     }
 
-    //  引擎正常情况下要几十 KB。设上限，防止 (size + PAGE_SIZE - 1) 溢出回绕
-    //  成一个小数字，然后 MmAllocatePagesForMdlEx 给出一个远小于预期的缓冲区。
+    // 校验请求大小上限，防止页对齐运算溢出回绕
     if (RequestedSize == 0 || RequestedSize > (16u * 1024u * 1024u)) {
         ProbeLog("AllocateAudioBuffer: rejected RequestedSize=%lu", RequestedSize);
         return STATUS_INVALID_PARAMETER;
     }
 
-    //  引擎默认只要 20480 字节 —— 48k/2ch/32bit 下只有 53 毫秒。
-    //  环形缓冲这么小，任何"定时去抓"的人都来不及：抓之前引擎已经绕回来覆盖了。
-    //  所以这里主动放大到至少 250ms，观察线程 50ms 轮询才留得下余量。
-    //  WaveRT 允许 miniport 返回比请求更大的 *ActualSize（必须是整页）。
+    // 将环形缓冲下限放大至 250ms 并按页对齐（WaveRT 允许返回大于请求值的整页缓冲）
     ULONG size;
     {
         ULONG want = m_BytesPerSec / 4;             // 250ms
@@ -419,9 +426,7 @@ CMiniportWaveRTStream::AllocateAudioBuffer(
         size = (want + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     }
 
-    //  MM_ALLOCATE_FULLY_REQUIRED：要么给满，要么失败。
-    //  不带这个 flag 时 MDL 可能比 size 短，接下来 RtlZeroMemory(m_Buffer, size)
-    //  就写到映射范围之外去了 —— 踩坏相邻内核 VA，症状正是随机硬挂/无 dump。
+    // 使用 MM_ALLOCATE_FULLY_REQUIRED 保证分配满额页，避免短 MDL 引发越界写
     m_BufferMdl = MmAllocatePagesForMdlEx(low, high, low, size, MmCached,
                                           MM_ALLOCATE_FULLY_REQUIRED);
     if (m_BufferMdl == NULL) {
@@ -429,7 +434,7 @@ CMiniportWaveRTStream::AllocateAudioBuffer(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    //  再核一次实际到手多少字节，别信 flag 一定听话
+    // 二次校验 MDL 实际字节数
     {
         ULONG got = MmGetMdlByteCount(m_BufferMdl);
         if (got < size) {
@@ -444,7 +449,7 @@ CMiniportWaveRTStream::AllocateAudioBuffer(
     m_Buffer = (PBYTE)MmGetSystemAddressForMdlSafe(m_BufferMdl,
                                                    NormalPagePriority | MdlMappingNoExecute);
     if (m_Buffer == NULL) {
-        //  MmAllocatePagesForMdlEx 建出来的 MDL 只能用 IoFreeMdl 释放
+        // MmAllocatePagesForMdlEx 分配的 MDL 须通过 MmFreePagesFromMdl + IoFreeMdl 释放
         MmFreePagesFromMdl(m_BufferMdl);
         IoFreeMdl(m_BufferMdl);
         m_BufferMdl = NULL;
@@ -459,12 +464,10 @@ CMiniportWaveRTStream::AllocateAudioBuffer(
     *OffsetFromFirstPage = 0;
     *CacheType           = MmCached;
 
-    //  记下映射地址：万一观察线程读到 unmapped，日志里能直接对上故障地址
     ProbeLog("AllocateAudioBuffer: req=%lu actual=%lu mdl=%p va=%p",
           RequestedSize, size, m_BufferMdl, m_Buffer);
 
-    //  起 PCM 观察线程：它按 m_BytesPerSec 推算引擎写指针，读最近一小段算电平。
-    //  失败不影响播放，只是看不到电平。
+    // 启动可选 PCM 观察线程（失败不影响播放）
     {
         NTSTATUS mst = LdacPcmStart(m_Buffer, m_BufferSize, m_BytesPerSec,
                                   m_Channels, m_BitsPerSample, m_IsFloat);
@@ -478,21 +481,17 @@ CMiniportWaveRTStream::AllocateAudioBuffer(
 STDMETHODIMP_(VOID)
 CMiniportWaveRTStream::FreeAudioBuffer(_In_opt_ PMDL AudioBufferMdl, _In_ ULONG BufferSize)
 {
-    //  这一行是关键的判据：如果崩溃前日志里出现过它，
-    //  就说明缓冲区是被这里解映射的，而不是观察线程自己越界。
     ProbeLog("FreeAudioBuffer: enter  mdl=%p va=%p size=%lu  bufSizeArg=%lu monitor=%u",
           AudioBufferMdl, m_Buffer, m_BufferSize, BufferSize, (ULONG)m_MonitorOn);
 
     UNREFERENCED_PARAMETER(BufferSize);
 
-    //  必须先停观察线程，否则它还在读 m_Buffer 这个内核映射，
-    //  下面 MmUnmapLockedPages / IoFreeMdl 之后就是 use-after-free。
+    // 解除映射前必须先停止观察线程，防止 use-after-free
     if (m_MonitorOn) {
         BOOLEAN stopped = LdacPcmStop();
         m_MonitorOn = FALSE;
         if (!stopped) {
-            //  线程没停干净。缓冲区绝对不能释放 —— 泄漏一个几十 KB 的
-            //  MDL 换一次不蓝屏，这笔账很划算。设备下次枚举会重新分配。
+            // 线程未在超时内退出时保留缓冲映射，宁可泄漏也不触发 UAF
             ProbeLog("!!! FreeAudioBuffer: monitor still running, leaking buffer (%lu bytes)",
                   m_BufferSize);
             m_BufferMdl  = NULL;
@@ -590,15 +589,12 @@ CMiniportWaveRT::DataRangeIntersection(
     ULONG needed = sizeof(KSDATAFORMAT_WAVEFORMATEX);
     *ResultantFormatLength = needed;
 
-    //  PortCls 先传 OutputBufferLength=0 问需要多大，这时必须回
-    //  STATUS_BUFFER_TOO_SMALL；回 INVALID_PARAMETER 会让上层认为
-    //  这个 pin 没有可用格式，端点就打不开了。
+    // 按 KS 约定，查询长度（OutputBufferLength 不足或指针为空）时须返回 STATUS_BUFFER_TOO_SMALL
     if (ResultantFormat == NULL || OutputBufferLength < needed) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    //  默认 48k/16bit/2ch，但对端指定了就尽量照办，
-    //  否则共享模式会因为「回了一个不一样的格式」而失败。
+    // 默认 48k/16bit/2ch，若对端指定合法格式则按请求匹配
     WORD  ch      = 2;
     DWORD rate    = 48000;
     WORD  bits    = 16;
@@ -682,8 +678,7 @@ CMiniportWaveRT::NewStream(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    //  设备格式从这里进来（PortCls 不调 SetFormat）。不记下来的话，
-    //  AllocateAudioBuffer 起观察线程时用的是构造函数默认值。
+    // PortCls 建流时通过 DataFormat 直接传入格式（不另调 SetFormat），此处须立即应用
     if (DataFormat != NULL) {
         NTSTATUS fst = s->ApplyFormat(DataFormat);
         ProbeLog("wave: NewStream ApplyFormat -> 0x%08X", fst);

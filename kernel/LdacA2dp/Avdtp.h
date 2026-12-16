@@ -12,11 +12,9 @@ extern "C" {
 #endif
 
 // --------------------------------------------------------------- 报文头 ---
-//  AVDTP 信令单元 = [1B 头][1B 信号 ID][载荷...]，**没有长度字段**。
-//  载荷长度由 L2CAP 交付长度决定。
-//    头 byte0:  bit7-4 Transaction Label | bit3-2 Packet Type | bit1-0 Message Type
-//    分片时：Start 包多 1 字节 NOSP(高4位)，信号 ID 顺延到第 3 字节；
-//            Continue / End 包只有 1 字节头，没有信号 ID。
+// AVDTP 信令单元 = [1B 头][1B 信号 ID][载荷...]，无长度字段（由 L2CAP 长度决定）。
+// 头 byte0：bit7-4 Transaction Label | bit3-2 Packet Type | bit1-0 Message Type；
+// 分片时 Start 包多 1B NOSP（信号 ID 顺延至第 3 字节），Continue/End 包仅含 1B 头。
 #define AVDTP_PKT_SINGLE   0x00
 #define AVDTP_PKT_START    0x01
 #define AVDTP_PKT_CONTINUE 0x02
@@ -28,16 +26,7 @@ extern "C" {
 #define AVDTP_MT_GENERAL    0x01
 
 // ------------------------------------------------------------- 信号 ID ---
-//  只认规范值。网上有资料按 0x00 起算整表偏移 -1（AOSP 旧注释/部分博客），
-//  早先的实现曾「两种都试」——退到偏移 -1 时发出的是 **0x00（RESERVED）**，
-//  等于拿保留信号去戳对端，会让它静默把会话标成异常（不断链、只是不再理人）。
-//  2026-11-03 已删掉那条探测路径，只发 0x01。
-//  AVDTP 信号标识 —— 这些就是规范值（AVDTP 1.3 Table 8.19），别再偏移：
-//    Discover = 0x01, GetCapabilities = 0x02, SetConfiguration = 0x03,
-//    Open = 0x06, Start = 0x07 ...
-//  之前整套写成 0x00 起（Discover=0x00），靠 g_SigOff 校准去补 —— 结果接收侧
-//  没归一化，耳机发来的 Discover(0x01) 被当成 GetCapabilities，回了 17 字节
-//  能力列表，耳机不认就沉默了。常量对齐规范，偏移机制只留作最后兜底。
+// AVDTP 1.3 规范信号标识（Table 8.19）
 #define AVDTP_MSG_DISCOVER         0x01
 #define AVDTP_MSG_GET_CAPABILITIES 0x02
 #define AVDTP_MSG_SET_CONFIGURATION 0x03
@@ -68,7 +57,7 @@ extern "C" {
 #define AVDTP_SONY_VENDOR_ID   0x0000012D
 #define AVDTP_SONY_CODEC_LDAC  0x00AA
 
-// LDAC 采样率/声道模式位定义已移至 ldac_io.h（内核/用户态共享的唯一权威）。
+// LDAC 采样率与声道模式位定义见 ldac_io.h
 
 #define AVDTP_MAX_SEPS      8
 #define AVDTP_MAX_CAPS      128
@@ -102,7 +91,7 @@ typedef struct _AVDTP_REPLY {
     UCHAR  Body[512];
 } AVDTP_REPLY, *PAVDTP_REPLY;
 
-//  ACP（被动）模式协商结果。耳机（JieLi）拨入后自己当 INT，我们只能应答。
+// ACP（被动）模式协商结果
 typedef struct _AVDTP_ACP_RESULT {
     BOOLEAN Discovered;
     BOOLEAN Configured;
@@ -114,8 +103,7 @@ typedef struct _AVDTP_ACP_RESULT {
     UCHAR   IntSeid;                 // 对端分配的本地 SEID
 } AVDTP_ACP_RESULT, *PAVDTP_ACP_RESULT;
 
-//  纯 ACP 被动服务：收一条命令 → 回一条响应 → 再收。全程串行，
-//  绝不并发提交 BRB（并发正是之前系统直接复位的高度嫌疑）。
+// 纯串行 ACP 应答循环：收命令、回响应，不在同一通道上并发提交 BRB
 NTSTATUS
 AvdtpServeAcp(_In_ PBTH_L2CAP_CHAN Chan, _Out_ PAVDTP_ACP_RESULT Res);
 
@@ -125,7 +113,7 @@ AvdtpXact(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Sig,
           _In_reads_opt_(Len) const UCHAR* Payload, _In_ USHORT Len,
           _Out_ PAVDTP_REPLY Reply);
 
-//  校准信号 ID 编号（0x00 起还是 0x01 起）。返回实际偏移，失败返回 -1。
+// 按规范信号基址（Discover = 0x01）校验信令通道；成功返回 0，失败返回 -1
 LONG
 AvdtpCalibrate(_In_ PBTH_L2CAP_CHAN Chan);
 
@@ -143,19 +131,14 @@ NTSTATUS
 AvdtpSetConfiguration(_In_ PBTH_L2CAP_CHAN Chan, _In_ const PAVDTP_SEP Sep,
                       _In_ UCHAR IntSeid, _In_ UCHAR RateBit, _In_ UCHAR ModeBit);
 
-//  SET_CONFIGURATION（SBC）：对照实验用，参数写死 48k / joint / 16 blocks / 8 subbands。
+// SET_CONFIGURATION（SBC）：按指定频率、声道与 bitpool 配置 SBC 端点
 NTSTATUS
 AvdtpSetSbcConfiguration(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR AcpSeid, _In_ UCHAR IntSeid,
                          _In_ UCHAR FreqNibble, _In_ UCHAR ModeNibble,
                          _In_ UCHAR MinBp, _In_ UCHAR MaxBp);
 
-//  SET_CONFIGURATION（AAC）：AAC 的 codec specific 是 8 字节（含 media/codec type），
-//  格式见 a2dp_aac_constants.h（AOSP）：
-//    [0] mediaType(0) [1] codecType(2) [2] ObjectType
-//    [3] 采样率位 8000..44100     [4] 高半字节 48000..96000 | 低半字节声道模式
-//    [5] bit7=VBR | bits0-6 码率 bit16-22
-//    [6][7] 码率 bit8-15 / bit0-7
-//  和 SBC/LDAC 一样：能力集是"位掩码"，配置必须选成**单比特**。
+// SET_CONFIGURATION（AAC）：8 字节 codec specific（Media/CodecType + ObjectType +
+// SfLow + SfHigh|ChMode + VBR|23b BitRate），各项能力位须选为单比特。
 NTSTATUS
 AvdtpSetAacConfiguration(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR AcpSeid, _In_ UCHAR IntSeid,
                          _In_ UCHAR ObjType, _In_ UCHAR SfLow, _In_ UCHAR SfHigh,
@@ -167,39 +150,16 @@ AvdtpOpen(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Seid);
 NTSTATUS
 AvdtpStart(_In_ PBTH_L2CAP_CHAN Chan, _In_ UCHAR Seid);
 
-//  能力解析/打印（Seid 仅用于日志）
+// 解析 SEP 能力字节并填充 AVDTP_SEP
 VOID
 AvdtpParseSep(_Inout_ PAVDTP_SEP Sep, _In_reads_(Len) const UCHAR* Body, _In_ ULONG Len);
 
 // ===========================================================================
-//  媒体传输（第二个 L2CAP 通道，PSM 33）
+//  媒体传输（L2CAP PSM 25 独立通道）：12 字节 RTP 头 + 完整编码帧
 // ===========================================================================
-//  信令走 PSM 25，媒体走 PSM 33，是两个独立通道。
-//
-//  AVDTP 媒体包 = 12 字节 RTP 头 + N 个**完整**的 LDAC transport frame：
-//
-//     0                   1                   2                   3
-//     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-//    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-//    |V=2|P|X|  CC   |M|     PT      |       sequence number         |
-//    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-//    |                           timestamp                           |
-//    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-//    |                             SSRC                              |
-//    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-//    |                  media payload (LDAC frames)                  |
-//
-//  * byte0 恒为 0x80（V=2 / P=X=0 / CC=0）
-//  * PT（载荷类型）= 96，A2DP 约定的动态类型
-//  * sequence number 每包 +1，16 位自然回绕
-//  * timestamp 单位是 **PCM 采样数**，每包 + (128 × 帧数)；32 位自然回绕
-//  * M（marker）只在每个 talk spurt 的第一个包置 1 —— 耳机靠它判断
-//    「新的一段音频开始了」，START / 重新开始播放后漏置会导致首帧被丢
-//
-//  和信令不同，媒体包**没有长度字段**：载荷长度就是 L2CAP 交付长度减 12。
-//  所以一个包里的载荷必须正好是若干个完整帧，不能把半帧塞进去。
-//  传输通道 PSM：规范不固定，取决于 ACP。UGREEN-BT505 实测对 33 完全不应答，
-//  改用与信令相同的 25（L2CAP 允许同一 PSM 上多条通道）。
+//  RTP 头：byte0=0x80(V=2)，byte1=(M<<7)|PT(96)，seq(16b BE)，timestamp(32b BE，
+//  单位为每声道采样数)，SSRC(32b BE)。无长度字段，载荷长度由 L2CAP 交付长度减 12 决定；
+//  talk spurt 首包置 M=1。
 #define AVDTP_MEDIA_PSM       25
 #define AVDTP_SIGNAL_PSM      25
 #define AVDTP_RTP_HDR_LEN     12
@@ -224,9 +184,7 @@ AvdtpMediaReset(_Out_ PAVDTP_MEDIA_STATE St, _In_ ULONG Ssrc);
 VOID
 AvdtpMediaBeginTalkSpurt(_Inout_ PAVDTP_MEDIA_STATE St);
 
-//  组一个媒体包。SamplesInPayload = 128 × 本次载荷里的帧数。
-//  返回写入的总字节数（12 + PayloadLen）；参数不合法或容量不够返回 0，
-//  且**不会**改动 St（失败不能消耗序列号/时间戳，否则对端会看到空洞）。
+// 封装 RTP 媒体包，返回写入总字节数；失败返回 0 且不推进 St（避免序列号空洞）
 ULONG
 AvdtpMediaBuildPacket(_Inout_ PAVDTP_MEDIA_STATE St,
                       _In_reads_(PayloadLen) const UCHAR* Payload,
