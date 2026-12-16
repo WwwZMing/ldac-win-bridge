@@ -19,11 +19,10 @@ internal sealed class Core
     private double _pps;
     private DateTime _started = DateTime.MinValue;
 
-    //  LocalSystem 的 LOCALAPPDATA 在 systemprofile 下，GUI 和诊断脚本都够不着，
-    //  统一放 ProgramData（服务有全权，管理员可读）。
+    // 放于 ProgramData，保证 LocalSystem 服务可写且用户态诊断可读
     public string SenderLogPath { get; } = @"C:\ProgramData\LdacPanel\sender.log";
 
-    /// <summary>优先用 exe 旁边的发送端（发布布局），否则退到开发目录。</summary>
+    /// <summary>优先使用同目录 ldac-send.exe，否则回退到开发构建路径。</summary>
     public string SenderExe { get; } =
         System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "ldac-send.exe"))
             ? System.IO.Path.Combine(AppContext.BaseDirectory, "ldac-send.exe")
@@ -38,8 +37,7 @@ internal sealed class Core
             EnsureSwitchKey();
             if (_sender.Running) return true;
 
-            //  服务起来前可能留着上一代的孤儿（服务被强杀时子进程不会跟着死）。
-            //  发送端有全局单实例互斥，孤儿在 = 新进程秒退，所以必须先清干净。
+            // 清理残留发送端进程，避免其全局单实例互斥阻塞新进程启动
             KillStraySenders();
             RotateSenderLog();
 
@@ -54,7 +52,7 @@ internal sealed class Core
                     if (_sender.Running)
                     {
                         _started = DateTime.Now;
-                        LastError = "";          // 之前那次失败的错误别留在界面上
+                        LastError = "";          // 清除上次失败错误
                         PanelLog.Write($"core: sender started {args}");
                         return true;
                     }
@@ -72,10 +70,7 @@ internal sealed class Core
         }
     }
 
-    /// <summary>
-    /// 真正生效的编解码器以**内核**为准：注册表默认值和面板上次的选择都可能已经
-    /// 不是这次会话协商的那个。发送端拿错编解码器就是"数据在流、只有噪音"。
-    /// </summary>
+    /// <summary>以内核当前协商的编解码器为准，避免发送端编码格式与链路不一致。</summary>
     private string EffectiveCodec()
     {
         var st = Ctl.Status(out _);
@@ -88,10 +83,7 @@ internal sealed class Core
         return _codec;
     }
 
-    /// <summary>
-    /// 把上一代 sender.log 改名留档再起新进程：发送端自己用 fopen("w") 打开日志，
-    /// 不轮转的话上一次崩溃/重连的记录会被直接截断，事后无从对照。只留最近 10 份。
-    /// </summary>
+    /// <summary>启动前轮转旧 sender.log（发送端以覆盖模式打开），保留最近 10 份。</summary>
     private void RotateSenderLog()
     {
         try
@@ -163,9 +155,7 @@ internal sealed class Core
             return false;
         }
 
-        //  写进驱动的开机默认值：IOCTL 只改运行时变量，重启后驱动会重新读
-        //  Parameters\Codec，不落盘的话"切到 LDAC、重启又变回 AAC"。
-        //  服务是 LocalSystem，写 HKLM 不需要额外权限。
+        // 同步写入驱动 Parameters\Codec 作为重启后默认值（IOCTL 仅改运行时状态）
         try
         {
             using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
@@ -178,18 +168,11 @@ internal sealed class Core
             PanelLog.Write($"core: codec {codec} not persisted: {ex.Message}");
         }
 
-        //  会话配置在建立时决定，所以要重建一次：停发送端 -> STOP -> START。
-        //  ⚠ STOP 之后必须留一下再 START：驱动要把两条 L2CAP 关掉、btport 要
-        //  回收句柄，紧接着 START 会拿到 STATUS_INVALID_DEVICE_STATE
-        //  （0xC0000184，实测：切 AAC 时发送端连续两次"立即退出"）。
+        // 编解码器在建链时协商：运行中切换先停机并重置退避，交由看护器异步重建会话，
+        // 避免同步重连阻塞调用方或在 L2CAP/ACL 释放完成前误报错误。
         if (wasRunning)
         {
             Stop();
-            //  ⚠ 这里**不要**同步 Start()。实测：STOP 之后立刻 START 会拿到
-            //  ERROR_DEVICE_NOT_CONNECTED(1167) —— 拆掉 A2DP 会话时对端把 ACL
-            //  也放了，得重新 page 回来（几秒到十几秒）。同步重试只会把
-            //  一次"等它回来"的常态显示成红色错误，而且 GUI 线程会被堵住。
-            //  交给 supervisor：它本来就有 1s..30s 的退避重试，成功后自己清错误。
             lock (_sync)
             {
                 _backoffMs = BackoffMinMs;
@@ -214,17 +197,13 @@ internal sealed class Core
     private const int BackoffMaxMs = 30000;
 
     /// <summary>
-    /// 用户态 supervisor —— **整条重连策略都在这里**（内核不做任何重试）。
-    ///
-    /// 内核只提供 START/STOP/SEND/STATUS 四个原子动作；什么时候重试、退避多久、
-    /// 发送端什么时候起，全由这里决定。这样重连逻辑崩了只是进程重启，
-    /// 不会把整机蓝屏（2026-11-08 重构的初衷）。
+    /// 启动链路看护定时器：负责重连、指数退避与发送端看护（内核仅提供原子 IOCTL，不执行重试）。
     /// </summary>
     public void StartWatchdog()
     {
         _watchdog = new System.Threading.Timer(_ =>
         {
-            //  START 在设备不在时可能阻塞几秒，别让定时器重入
+            // 防止阻塞中的重连调用触发定时器重入
             if (Interlocked.Exchange(ref _supervising, 1) != 0) return;
             try { Supervise(); }
             catch (Exception ex) { PanelLog.Write($"supervisor: {ex.Message}"); }
@@ -264,6 +243,8 @@ internal sealed class Core
 
     private static bool? _switchLogged;
     private int _lastLoggedState = -1;
+    private uint _kmLastPackets;
+    private DateTime _kmLastPacketsAt = DateTime.MinValue;
 
     private void Supervise()
     {
@@ -272,7 +253,7 @@ internal sealed class Core
         var st = Ctl.Status(out _);
         if (st is null)
         {
-            //  驱动不在（未装/设备已移除）：什么都不做，等它回来。
+            // 驱动未加载或设备未就绪，等待下次轮询
             return;
         }
 
@@ -286,19 +267,36 @@ internal sealed class Core
         {
             _backoffMs = BackoffMinMs;
             _nextLinkAttempt = DateTime.MinValue;
-            if (!_sender.Running) Start();
+            if (!_sender.Running)
+            {
+                _kmLastPackets = st.Value.Packets;
+                _kmLastPacketsAt = DateTime.UtcNow;
+                Start();
+                return;
+            }
+
+            // 包计数停滞检测：发送端运行但 8 秒无发包视为链路假死，主动拆建恢复
+            var packets = st.Value.Packets;
+            if (packets != _kmLastPackets || _kmLastPacketsAt == DateTime.MinValue)
+            {
+                _kmLastPackets = packets;
+                _kmLastPacketsAt = DateTime.UtcNow;
+                return;
+            }
+            if ((DateTime.UtcNow - _kmLastPacketsAt).TotalSeconds >= 8)
+            {
+                PanelLog.Write($"supervisor: no packets for 8s in STREAMING (packets={packets}), rebuilding link");
+                Stop();
+                _kmLastPacketsAt = DateTime.MinValue;
+                _nextLinkAttempt = DateTime.MinValue;
+            }
             return;
         }
 
+        _kmLastPacketsAt = DateTime.MinValue;
         if (DateTime.UtcNow < _nextLinkAttempt) return;
 
-        //  只有在"曾经连上过"（STREAMING）时才需要 STOP 去清残留死通道。
-        //  ⚠ 不能在 ERROR 时也 STOP：耳机不在时每个重试都会变成
-        //  "开通道→关通道"的churn，而 0x139 那类内核链表损坏正是
-        //  高频 open/close BRB 时最容易触发（2026-11-08 实测）。
-        if (st.Value.State == (int)LdacState.Streaming) Ctl.Stop(out _);
-
-        //  Addr 全零 = 用驱动的默认目标；RateBit 0 = 选对端支持的最高采样率。
+        // Addr 全零表示使用驱动默认目标；RateBit=0 表示选择对端支持的最高采样率
         var req = new byte[7];
         var ok = Ctl.Start(req, out var err);
         var after = Ctl.Status(out _)?.State ?? -1;
@@ -309,17 +307,13 @@ internal sealed class Core
         PanelLog.Write($"supervisor: START ok={ok} err={err} state={after} next-attempt-in={_backoffMs}ms");
     }
 
-    /// <summary>
-    /// 用户态 AVDTP 路径：面板自己建链，然后把媒体槽位交给发送端。
-    /// 内核完全不知道 AVDTP 的存在（只有 L2CAP 原语）。
-    /// </summary>
+    /// <summary>用户态 AVDTP 看护路径：服务侧完成建链并将媒体槽位交给发送端。</summary>
     private uint _umLastPackets;
     private DateTime _umLastPacketsAt = DateTime.MinValue;
 
     private void SuperviseUserModeAvdtp()
     {
-        //  链路存活检测：STREAMING 但内核计数不动 = 实际已经断了。
-        //  没有这个检查，用户态 AVDTP 会在"通道还在、对端不回"时一直假装活着。
+        // 包计数停滞检测：6 秒无发包视为链路断开，拆链重建
         if (_avdtp != null && _sender.Running)
         {
             var st0 = Ctl.Status(out _);
@@ -364,11 +358,7 @@ internal sealed class Core
         _nextLinkAttempt = DateTime.UtcNow.AddMilliseconds(_backoffMs);
     }
 
-    /// <summary>
-    /// 确保 HKLM\SOFTWARE\LdacPanel 存在，并写入 UserModeAvdtp 的默认值 0。
-    /// 驱动也会读这个键（用户态接管时拒绝内核 START），所以它必须可预测地存在。
-    /// 已存在的值绝不覆盖。
-    /// </summary>
+    /// <summary>确保 HKLM\SOFTWARE\LdacPanel\UserModeAvdtp 存在（默认 0），不覆盖已有值。</summary>
     private static void EnsureSwitchKey()
     {
         try
@@ -381,13 +371,10 @@ internal sealed class Core
         catch (Exception ex) { PanelLog.Write("core: switch key: " + ex.Message); }
     }
 
-    /// <summary>
-    /// 问发送端"系统混音率是多少"（--probe-rate 只开 WASAPI、不碰驱动），
-    /// 换成 LDAC 的采样率位。协商率必须和混音率一致，否则音调是错的。
-    /// </summary>
+    /// <summary>探测音频端点系统混音率并映射为 LDAC 采样率位，使协商率与混音率一致。</summary>
     private byte ProbeMixRateBit()
     {
-        //  端点刚注册时音频栈要几百毫秒才建成，前几次探测可能失败 —— 重试几次。
+        // 端点刚注册后音频栈需要短暂初始化，重试等待就绪
         for (var attempt = 0; attempt < 4; attempt++)
         {
             var bit = ProbeMixRateBitOnce();
@@ -488,8 +475,7 @@ internal sealed class Core
             snap.Codec = status.Value.Codec;
         }
 
-        //  用户态 AVDTP 模式下内核状态永远是 IDLE（内核没参与协商），
-        //  必须用会话自己的状态覆盖，否则面板会显示"未连接"但实际在出声。
+        // 用户态 AVDTP 模式下内核不参与协商，需以服务侧会话状态覆盖快照字段
         snap.UserModeAvdtp = UserModeAvdtpEnabled();
         if (snap.UserModeAvdtp)
         {

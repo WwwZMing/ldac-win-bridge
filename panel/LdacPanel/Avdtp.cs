@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace LdacPanel;
 
-/// <summary>L2CAP 原语的抽象：生产环境走 Ctl（内核 IOCTL），测试环境走假实现。</summary>
+/// <summary>L2CAP 原语抽象（生产环境经内核 IOCTL，测试可注入桩实现）。</summary>
 internal interface IL2cap
 {
     uint Open(ushort psm, byte[]? addr6, out uint mtu, out int status);
@@ -13,11 +13,7 @@ internal interface IL2cap
 }
 
 /// <summary>
-/// 用户态 AVDTP 客户端（INT 角色）。
-///
-/// 内核只提供 L2CAP 的 open/send/recv/close 四个原语；Discover / GetCapabilities /
-/// SetConfiguration / Open / Start 这些协议动作全部在这里完成。
-/// 这样协议逻辑崩了只是进程重启，不会蓝屏（见 docs/refactor-plan.md）。
+/// 用户态 AVDTP 客户端（INT 角色），基于内核 L2CAP open/send/recv/close 原语完成建链协商。
 /// </summary>
 internal sealed class Avdtp : IDisposable
 {
@@ -85,13 +81,10 @@ internal sealed class Avdtp : IDisposable
     }
 
     /// <summary>
-    /// 完整建链：Discover → GetCaps → SetConfig → (开媒体通道) → Start。
-    /// prefRate 是系统混音率对应的 LDAC 位（0 = 不指定，选对端最高）：
-    /// 协商率必须和混音率一致，否则不重采样的情况下音调会错。
+    /// 执行完整建链：Discover -> GetCapabilities -> SetConfiguration -> Open Media -> Start。
     /// </summary>
     /// <param name="probeRate">
-    /// 在建链过程中（Discover 之后、SetConfiguration 之前）回调，用来取系统混音率。
-    /// 必须在这里取：音频端点是跟着 AVDTP 通道出现的，开跑之前它还不存在。
+    /// 在 Discover 之后、SetConfiguration 之前回调，用于读取已就绪端点的系统混音率对应 LDAC 位（0 表示选最高）。
     /// </param>
     public bool Connect(byte[]? addr6, byte intSeid, Func<byte>? probeRate, out string error)
     {
@@ -115,14 +108,14 @@ internal sealed class Avdtp : IDisposable
             error = "no LDAC SEP found";
             return false;
         }
-        //  这时候 AVDTP 通道已经起来 → 驱动注册了音频端点 → 才能探到混音率。
+        // 此时信号通道已建起且端点已注册，探测系统混音率
         var prefRate = probeRate?.Invoke() ?? 0;
         PickRateMode(LdacSep, prefRate);
 
         if (!SetConfiguration(LdacSep, intSeid, out error)) return false;
         PanelLog.Write($"avdtp: configured acp={LdacSep.Id} int={intSeid} rate=0x{ChosenRateBit:X2} mode=0x{ChosenModeBit:X2}");
 
-        //  媒体通道：同一 PSM 25 的第二条 L2CAP。
+        // 在同一 PSM 25 上建立第二条 L2CAP 作为媒体通道
         _mediaSlot = _l2.Open(Psm, addr6, out var mediaMtu, out var mst);
         if (_mediaSlot == 0)
         {
@@ -132,10 +125,7 @@ internal sealed class Avdtp : IDisposable
         MediaMtu = mediaMtu;
         PanelLog.Write($"avdtp: media slot={_mediaSlot} mtu={mediaMtu}");
 
-        //  ⚠ 这两个信号是**容忍式**的，和内核原来的行为一致：
-        //  实测 BT505 的 TG 对 AVDTP Open / Start 经常不应答，但照样出声。
-        //  内核当初只发 Start（没发 Open），超时也直接判 STREAMING；
-        //  这里保留同样的容忍度，否则"规范上更对"的写法反而会让它不出声。
+        // 部分接收端对 AVDTP Open/Start 不回 ACK 但仍正常进入流式播放，超时后容忍继续
         if (!Simple(SigOpen, LdacSep.Id, out var openErr))
         {
             PanelLog.Write($"avdtp: open not acked ({openErr}) -- continuing");
@@ -152,9 +142,7 @@ internal sealed class Avdtp : IDisposable
 
     private List<Sep>? Discover(out string error)
     {
-        //  ⚠ 必须重试：实测这个 sink 对"刚开通道后的第一条 Discover"经常不应答，
-        //  换一条通道/过一秒再发就正常（内核 AvdtpDiscover 也是 3 次 × 5s + 1.5s 间隔）。
-        //  只发一次会让整个会话在第一步就失败。
+        // 通道初建后部分接收端会丢弃首个 Discover，最多重试 3 次（每次超时 5s、间隔 1.5s）
         byte[]? rsp = null;
         error = "discover not attempted";
         for (var attempt = 0; attempt < 3; attempt++)
@@ -213,7 +201,7 @@ internal sealed class Avdtp : IDisposable
                         sep.CodecDataOffset = d;
                         sep.RateBits = caps[d + 8];
                         sep.ModeBits = caps[d + 9];
-                        //  codec specific 格式：00(media) FF(codec) vendor(4) codec(2) rate mode
+                        // codec specific 布局：media(1) codec(1) vendor(4) codecId(2) rate(1) mode(1)
                         sep.RateOffset = d + 8;
                         sep.ModeOffset = d + 9;
                     }
@@ -226,8 +214,7 @@ internal sealed class Avdtp : IDisposable
 
     private void PickRateMode(Sep sep, byte prefRate)
     {
-        //  有偏好且对端支持就用偏好（混音率匹配，避免音调错）；
-        //  否则从高到低：96k/48k/44.1k。模式优先立体声。
+        // 优先匹配混音率偏好，否则按 96k > 48k > 44.1k 选取；声道模式优先立体声
         var rate = (byte)0;
         if (prefRate != 0 && (sep.RateBits & prefRate) != 0) rate = prefRate;
         else if ((sep.RateBits & 0x04) != 0) rate = 0x04;        // 96k
@@ -244,8 +231,7 @@ internal sealed class Avdtp : IDisposable
     {
         var caps = new List<byte> { (byte)(sep.Id << 2), (byte)(intSeid << 2) };
 
-        //  回放对端的能力元素，只留 Media Transport + Media Codec，并把
-        //  codec specific 的 rate/mode 换成"单比特实际配置"（内核 Avdtp.c 同款）。
+        // 回放对端 Media Transport 与 Media Codec 能力元素，并将 rate/mode 替换为选定单比特
         var i = 0;
         while (i + 1 < sep.Caps.Length)
         {
@@ -261,8 +247,7 @@ internal sealed class Avdtp : IDisposable
                 for (var k = 0; k < hdr + len; k++) caps.Add(sep.Caps[i + k]);
                 if (cat == CatMediaCodec && sep.HasLdac && sep.RateOffset >= 0)
                 {
-                    //  注意：写的是 codec specific 里的 rate/mode 两字节，
-                    //  不是元素开头（那里是 media type / codec type）。
+                    // 仅覆写 codec specific 中的 rate/mode 两字节
                     var rel = sep.RateOffset - (i + hdr);
                     if (rel >= 0 && rel + 2 <= len)
                     {
@@ -315,7 +300,7 @@ internal sealed class Avdtp : IDisposable
 
             var mt = (byte)(rsp[0] & 0x03);
             var tl = (byte)(rsp[0] >> 4);
-            if (mt == MtCmd) continue;          // 对端命令：这一版只做 INT
+            if (mt == MtCmd) continue;          // 忽略对端命令（仅处理 INT 应答）
             if (tl != sentTl) continue;
             if (mt == MtReject || mt == MtGeneral)
             {

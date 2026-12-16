@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace LdacPanel;
 
-/// <summary>ldac-send.exe 的进程管理：拉起、读回显、停掉。</summary>
+/// <summary>ldac-send.exe 进程管理：启动、解析标准输出统计与停止。</summary>
 internal sealed class Sender
 {
     private static readonly Regex PktLine =
@@ -15,7 +15,7 @@ internal sealed class Sender
     private Process? _process;
     private DateTime _startedAt;
 
-    /// <summary>发送端自己写的日志路径（我们只读它，不打开）。</summary>
+    /// <summary>发送端日志文件路径（由子进程创建写入，服务侧仅只读）。</summary>
     public string LogPath { get; set; } = "";
 
     public long Packets { get; private set; }
@@ -54,9 +54,7 @@ internal sealed class Sender
             if (!process.Start()) return false;
             _startedAt = DateTime.Now;
             PanelLog.Write($"sender: started pid={process.Id}");
-            //  ⚠ 日志文件由 ldac-send.exe 自己创建并写入（--log）。
-            //  面板绝不能先 fopen 它：StreamWriter 默认 FileShare.Read 会独占，
-            //  子进程 fopen("w") 直接失败，结果就是"文件 0 字节"。
+            // 日志文件由 ldac-send.exe 自行创建写入（--log），面板侧不得先以独占模式打开
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             _process = process;
