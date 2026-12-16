@@ -24,7 +24,9 @@ int WasapiStart(WasapiCap** Out, unsigned* Rate, unsigned* Channels, unsigned* B
 int WasapiStartMatch(const char* Match, WasapiCap** Out, unsigned* Rate,
                      unsigned* Channels, unsigned* Bits);
 
-//  拉走已捕获的音频（原始混音格式字节）。返回拷走的字节数（可能为 0，最多阻塞 ~20ms）。
+//  拉走已捕获的音频（原始混音格式字节）。
+//  返回值：>0 拷走的字节数（恒为 BlockAlign 整数倍）；0 暂无新数据（最多阻塞 ~5ms）；
+//         <0 采集句柄已失效或发生致命错误（如端点重建/格式变化），调用方需重建采集器。
 int WasapiRead(WasapiCap* Cap, unsigned char* Buf, int Bytes);
 
 void WasapiStop(WasapiCap* Cap);

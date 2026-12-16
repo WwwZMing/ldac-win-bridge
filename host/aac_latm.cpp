@@ -1,34 +1,6 @@
-// ============================================================================
-//  aac_latm.cpp — AAC-LC 编码（Media Foundation MFT）+ LATM 封帧
-// ============================================================================
-//  为什么不用 fdk-aac：许可证（Fraunhofer FDK AAC License）不允许随便分发
-//  二进制；Windows 自带 AAC MFT 免许可、免打包，缺点是要自己拼 LATM。
-//
-//  ---- A2DP AAC 的负载格式（ISO/IEC 14496-3 LATM，muxConfigPresent=1）----
-//  每帧一个 AudioMuxElement（按字节对齐，所以可以首尾相连）：
-//
-//    useSameStreamMux            1 bit   首帧 0（带 SMC），之后 1
-//    [StreamMuxConfig]           ——仅首帧——
-//      audioMuxVersion           1 bit   = 0
-//      allStreamsSameTimeFraming 1 bit   = 1
-//      numSubFrames              6 bit   = 0   （1 帧 - 1）
-//      numProgram                4 bit   = 0   （1 个 - 1）
-//      numLayer                  3 bit   = 0   （1 层 - 1）
-//      AudioSpecificConfig:      AOT(5)=2 LC / SF索引(4) / 声道(4) /
-//                                frameLengthFlag(1)=0 / dependsOnCoreCoder(1)=0 /
-//                                extensionFlag(1)=0
-//      frameLengthType           3 bit   = 0   （每 255 字节一个 0xFF 长度码）
-//      latmBufferFullness        8 bit   = 0xFF（VBR/未知）
-//      otherDataPresent          1 bit   = 0
-//      crcCheckPresent           1 bit   = 0
-//    PayloadLengthInfo           8*n bit       （255 切开，末字节余数）
-//    PayloadMux                  AU 原始字节
-//    fill                        补齐到字节边界
-//
-//  以上逐字段对照 AOSP external/aac 的 libMpegTPEnc/src/tpenc_latm.cpp 核过
-//  （CreateStreamMuxConfig / WriteAuPayloadLengthInfo / AdvanceAudioMuxElement），
-//  不是凭记忆写的。
-// ============================================================================
+// aac_latm.cpp — 基于 Windows Media Foundation MFT 的 AAC-LC 编码与 ISO/IEC 14496-3 LATM 封帧。
+// 每帧封装为字节对齐的 AudioMuxElement（muxConfigPresent=1, audioMuxVersion=1），
+// 默认每帧携带 StreamMuxConfig，供 A2DP MPEG-2/4 AAC 媒体负载直接传输。
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mfapi.h>
@@ -45,8 +17,7 @@
 #define WAVE_FORMAT_MPEG_HEAAC 0x1610
 #endif
 
-//  HEAACWAVEINFO 的后半截（WAVEFORMATEX 之后的部分），MF 要求放在
-//  MF_MT_USER_DATA 里；wPayloadType=0 才是"裸 raw_data_block"，没有 ADTS 头。
+// HEAACWAVEINFO 扩展尾部（放入 MF_MT_USER_DATA）；wPayloadType=0 输出裸 raw_data_block（无 ADTS 头）。
 #pragma pack(push, 1)
 typedef struct {
     WAVEFORMATEX wf;
@@ -63,8 +34,8 @@ struct AacLatm {
     int      rate;
     int      ch;
     int      bitrate;
-    LONGLONG ts;                 // 下一个输入样本的时间戳（100ns）
-    int      configSent;         // 已经发过 StreamMuxConfig
+    LONGLONG ts;                 // 下一个输入样本时间戳（100ns）
+    int      configSent;         // 已发送过 StreamMuxConfig
     long long framesOut;
 };
 
@@ -111,21 +82,14 @@ static int AacSfIndex(int rate)
     }
 }
 
-//  0 = 每帧带 SMC（默认，跟 Android 一致）；1 = 只在首帧带（对照实验）。
+// 0 = 每帧携带 StreamMuxConfig（默认）；1 = 仅首帧携带（LDAC_LATM_SMC_ONCE=1）。
 static int g_SmcOnce = -1;
 
-//  把一帧 AU 封成 AudioMuxElement 追加到 out/reused 位上。
-//  返回新的位数（调用方负责按 8 取整），失败返回 -1。
+// 将一帧裸 AAC AU 封装为 LATM AudioMuxElement 追加到位流，返回新位偏移，失败返回 -1。
 static int AppendMuxElement(AacLatm* c, BitW* w,
                             const unsigned char* au, int auLen)
 {
-    //  ⚠ 每帧都带 StreamMuxConfig（useSameStreamMux=0），不是只在首帧带。
-    //  依据：Android A2DP 的 AAC 编码器（stack/a2dp/a2dp_aac_encoder.cc）明确把
-    //  AACENC_HEADER_PERIOD 设成 1 —— fdk-aac 的 tpenc_latm.cpp 里 header period=1
-    //  的效果就是 latmFrameCounter 每帧归零，于是**每帧都插一份 SMC**。
-    //  我们的第一版只在首帧插、之后靠 useSameStreamMux=1 复用；这台 UGREEN
-    //  会接受协商（SetConfig/Open/Start 全 Accept），但一个音符都不出。
-    //  每帧多 5 字节，代价可以忽略。
+    // 默认每帧携带 StreamMuxConfig（useSameStreamMux=0），确保丢包或中途同步时对端仍可解码。
     if (auLen <= 0) return -1;
 
     if (g_SmcOnce < 0) {
@@ -140,31 +104,22 @@ static int AppendMuxElement(AacLatm* c, BitW* w,
 
         if (sf < 0) return -1;
 
-        //  ---- StreamMuxConfig（audioMuxVersion = 1，和 iPhone/Android 完全一致）----
-        //  依据：StackOverflow 35915317 里用 ISO 14496-3 参考实现逐字段解出来的
-        //  真实 iPhone 码流；也和我们从 AOSP external/aac 的 tpenc_latm.cpp
-        //  CreateStreamMuxConfig() 读到的分支一一对上。
-        //  ⚠ audioMuxVersion=1 不是"可选的高级玩法"：设为 0 时字段宽度完全不同
-        //  （没有 audioMuxVersionA，没有 taraBufferFullness，ASC 也不带 ascLen），
-        //  对端从第 3 位起就错位 —— 实测 UGREEN BT505 会照收不误但灯变色、不出声。
-        BwPut(w, 0, 1);                          // useSameStreamMux = 0（带配置）
+        // StreamMuxConfig (ISO/IEC 14496-3, audioMuxVersion=1)：
+        // 包含 audioMuxVersionA、taraBufferFullness 与带长度前缀的 AudioSpecificConfig。
+        BwPut(w, 0, 1);                          // useSameStreamMux = 0
         BwPut(w, 1, 1);                          // audioMuxVersion = 1
         BwPut(w, 0, 1);                          // audioMuxVersionA = 0
-        BwPut(w, 0xFF, 10);                      // taraBufferFullness = 255：先 2 位"值占几字节-1"=0，再 8 位值
+        BwPut(w, 0xFF, 10);                      // taraBufferFullness（LatmGetValue: 2b 字节数-1 + 8b 值）
         BwPut(w, 1, 1);                          // allStreamsSameTimeFraming = 1
         BwPut(w, 0, 6);                          // numSubFrames - 1 = 0
         BwPut(w, 0, 4);                          // numProgram - 1 = 0
         BwPut(w, 0, 3);                          // numLayer - 1 = 0
 
-        //  ---- ascLen：长度字段自己占 10 位，ASC 16 位，合起来要补齐到字节边界 ----
-        //  fdk 的算法是"先写一遍量出长度再回头写 ascLen"，等价于：
-        //      ascLen = ascBits + 补齐到 (10+ascLen) 是 8 的倍数
-        //  16 位 ASC → 10+22=32 → ascLen = 22（6 位填充位算在 ascLen 里）。
-        //  iPhone 实测也是 ascLen = 22、fillBits = 6。
+        // ascLen（10 bit）+ AudioSpecificConfig（16 bit）+ fillBits 须对齐字节边界（10+22=32）
         pad = (8 - ((10 + ascBits) & 7)) & 7;
         ascLen = ascBits + pad;
-        BwPut(w, (unsigned)ascLen, 10);          // 2 位"值占几字节-1" + 8 位值
-        BwPut(w, 2, 5);                          // audioObjectType = 2 (AAC LC)
+        BwPut(w, (unsigned)ascLen, 10);          // ascLen（LatmGetValue: 2b 字节数-1 + 8b 值）
+        BwPut(w, 2, 5);                          // audioObjectType = 2 (AAC-LC)
         BwPut(w, (unsigned)sf, 4);
         BwPut(w, (unsigned)c->ch, 4);
         BwPut(w, 0, 1);                          // frameLengthFlag
@@ -172,16 +127,16 @@ static int AppendMuxElement(AacLatm* c, BitW* w,
         BwPut(w, 0, 1);                          // extensionFlag
         if (pad) BwPut(w, 0, pad);               // fillBits
 
-        BwPut(w, 0, 3);                          // frameLengthType = 0
-        BwPut(w, 0xC0, 8);                       // latmBufferFullness = 192（iPhone 实测值）
+        BwPut(w, 0, 3);                          // frameLengthType = 0（变长 255 分段）
+        BwPut(w, 0xC0, 8);                       // latmBufferFullness
         BwPut(w, 0, 1);                          // otherDataPresent
         BwPut(w, 0, 1);                          // crcCheckPresent
         c->configSent = 1;
     } else {
-        BwPut(w, 1, 1);                  // useSameStreamMux = 1
+        BwPut(w, 1, 1);                          // useSameStreamMux = 1
     }
 
-    //  PayloadLengthInfo（frameLengthType 0：255 字节一段）
+    // PayloadLengthInfo（frameLengthType=0：每 255 字节写 0xFF，末字节写余数）
     {
         int rest = auLen;
         while (rest >= 255) {
@@ -191,7 +146,7 @@ static int AppendMuxElement(AacLatm* c, BitW* w,
         BwPut(w, (unsigned)rest, 8);
     }
 
-    //  PayloadMux：AU 原始字节
+    // PayloadMux：裸 AU 字节流
     {
         int i;
         for (i = 0; i < auLen; i++) BwPut(w, au[i], 8);
@@ -233,7 +188,7 @@ static void Drain(AacLatm* c, BitW* w, MFT_OUTPUT_STREAM_INFO* osi,
             return;
         }
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-            //  编码器换了输出类型（正常不会发生在固定参数下）；重新协商一次
+            // 输出类型变更时重新采用 MFT 首选输出类型
             IMFMediaType* nt = NULL;
             if (SUCCEEDED(c->mft->GetOutputAvailableType(0, 0, &nt)) && nt) {
                 c->mft->SetOutputType(0, nt, 0);
@@ -262,7 +217,7 @@ static void Drain(AacLatm* c, BitW* w, MFT_OUTPUT_STREAM_INFO* osi,
             }
             smp->Release();
         }
-        //  一次 ProcessOutput 只出一个 AU；继续拉直到 NEED_MORE_INPUT
+        // 每次 ProcessOutput 产出 1 个 AU，循环拉取至 MF_E_TRANSFORM_NEED_MORE_INPUT
     }
 }
 
@@ -313,7 +268,7 @@ AacLatm* AacLatmOpen(int rate, int channels, int bitrate, char* err, int errLen)
         goto fail;
     }
 
-    //  ---- 输出类型：AAC，裸 raw_data_block（payload type 0）----
+    // 输出类型：AAC-LC 裸 raw_data_block（payloadType=0，无 ADTS 头）
     memset(&hw, 0, sizeof(hw));
     hw.wf.wFormatTag      = WAVE_FORMAT_MPEG_HEAAC;
     hw.wf.nChannels       = (WORD)channels;
@@ -322,8 +277,8 @@ AacLatm* AacLatmOpen(int rate, int channels, int bitrate, char* err, int errLen)
     hw.wf.nBlockAlign     = 1;
     hw.wf.wBitsPerSample  = 0;
     hw.wf.cbSize          = (WORD)(sizeof(HeaacWaveInfo) - sizeof(WAVEFORMATEX));
-    hw.wPayloadType       = 0;       // 0 = 裸 AU（不是 ADTS）
-    hw.wAudioProfileLevelIndication = 0x29;   // AAC LC
+    hw.wPayloadType       = 0;                // 裸 AU（无 ADTS）
+    hw.wAudioProfileLevelIndication = 0x29;   // AAC-LC
     hw.wStructType        = 0;
 
     hr = MFCreateMediaType(&otype);
@@ -342,7 +297,7 @@ AacLatm* AacLatmOpen(int rate, int channels, int bitrate, char* err, int errLen)
     hr = c->mft->SetOutputType(0, otype, 0);
     if (FAILED(hr)) { if (err) sprintf_s(err, errLen, "SetOutputType 0x%08lX", (unsigned long)hr); goto fail; }
 
-    //  ---- 输入类型：PCM 16 bit 交错 ----
+    // 输入类型：16-bit 交错 PCM
     hr = MFCreateMediaType(&itype);
     if (FAILED(hr)) goto fail;
     itype->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
@@ -435,8 +390,7 @@ int AacLatmEncode(AacLatm* c, const short* pcm, int samples,
     bytes = w.bits >> 3;
     if (bytes <= 0) return 0;
 
-    //  一次喂 1024 采样通常出 1 个 AU；开头补缓冲时可能一次出 2 个，
-    //  所以帧数按实际情况报，RTP 时间戳才不会漂。
+    // MFT 内部存在帧缓冲，单次调用可能产出 0 或多个 AU，按实际产出帧数回报以维持 RTP 时间戳
     if (frames) *frames = (int)(c->framesOut - framesBefore);
     return bytes;
 }

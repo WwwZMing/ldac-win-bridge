@@ -1,11 +1,6 @@
-// ============================================================================
-//  wasapi_loop.cpp — WASAPI loopback 采集实现（C++/COM，独占 file）
-// ============================================================================
-//  参考 windows-driver-samples / Microsoft 文档的 loopback 标准用法：
-//    默认渲染端点 + AUDCLNT_STREAMFLAGS_LOOPBACK，共享模式。
-//  混音格式一般是 48kHz/2ch/float32（WAVE_FORMAT_EXTENSIBLE + IEEE_FLOAT 子格式）。
-//  没声音时引擎会带 SILENT 标志交付，此时缓冲内容无意义，必须清零。
-// ============================================================================
+// wasapi_loop.cpp — 共享模式 WASAPI loopback 音频采集。
+// 混音格式通常为 2ch float32（WAVE_FORMAT_EXTENSIBLE + IEEE_FLOAT）或 16-bit PCM；
+// 静音帧带 AUDCLNT_BUFFERFLAGS_SILENT，缓冲区内容无效须显式清零。
 
 #include <stdio.h>
 #include <string.h>
@@ -14,8 +9,7 @@
 
 #include "wasapi_loop.h"
 
-// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {00000003-0000-0010-8000-00aa00389b71}
-// 手写这份 GUID，避免为它去拉 ksmedia.h
+// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT（直接内联以避免引入 ksmedia.h）
 static const GUID kGuidIeeeFloat =
     { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 
@@ -34,7 +28,7 @@ static int HrFailed(HRESULT hr, const char* what)
     return 0;
 }
 
-//  按名字子串在启用的渲染端点里挑一个。找不到返回 NULL。
+// 按友好名称子串匹配激活的渲染端点，未命中返回 NULL。
 static IMMDevice* PickDeviceByName(IMMDeviceEnumerator* enumr, const char* needle)
 {
     IMMDeviceCollection* coll = NULL;
@@ -56,7 +50,7 @@ static IMMDevice* PickDeviceByName(IMMDeviceEnumerator* enumr, const char* needl
 
         PropVariantInit(&pv);
         if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &store)) && store) {
-            //  {a45c254e-df1c-4efd-8020-67d146a850e0},14 = PKEY_Device_FriendlyName
+            // PKEY_Device_FriendlyName
             const PROPERTYKEY kName = {
                 { 0xa45c254e, 0xdf1c, 0x4efd,
                   { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
@@ -95,7 +89,7 @@ int WasapiStartMatch(const char* Match, WasapiCap** Out, unsigned* Rate,
     if (HrFailed(hr, "CoCreateInstance(MMDeviceEnumerator)")) return 1;
 
     if (Match && *Match) {
-        //  按名字挑，不用默认端点：SSH 是 session 0，默认端点不是用户听的那个
+        // Session 0 下默认渲染端点通常与交互会话不同，优先按名称显式选择
         device = PickDeviceByName(enumerator, Match);
         enumerator->Release();
         if (!device) {
@@ -119,7 +113,7 @@ int WasapiStartMatch(const char* Match, WasapiCap** Out, unsigned* Rate,
     hr = c->Client->GetMixFormat(&c->Fmt);
     if (HrFailed(hr, "GetMixFormat")) goto fail;
 
-    // 只接 2ch；位深支持 32float（共享模式常态）与 16PCM，其余明确拒绝
+    // 仅支持 2 声道 32-bit float 或 16-bit PCM 混音格式
     if (c->Fmt->nChannels != 2) {
         fprintf(stderr, "wasapi: mix format has %d channels, only 2 supported\n",
                 c->Fmt->nChannels);
@@ -131,7 +125,7 @@ int WasapiStartMatch(const char* Match, WasapiCap** Out, unsigned* Rate,
         goto fail;
     }
     if (c->Fmt->wBitsPerSample == 32) {
-        // 确认 32bit 是 float 而不是 int32
+        // 校验 32-bit 混音格式为 IEEE float
         BOOLEAN isFloat = (c->Fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
         if (!isFloat && c->Fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && c->Fmt->cbSize >= 22) {
             const WAVEFORMATEXTENSIBLE* ex = (const WAVEFORMATEXTENSIBLE*)c->Fmt;
@@ -143,7 +137,7 @@ int WasapiStartMatch(const char* Match, WasapiCap** Out, unsigned* Rate,
         }
     }
 
-    // 200ms 缓冲，loopback 共享模式；轮询节奏由调用方决定
+    // 共享模式 loopback，200ms 引擎缓冲（单位 100ns），轮询由调用方控制
     hr = c->Client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                AUDCLNT_STREAMFLAGS_LOOPBACK,
                                2000000, 0, c->Fmt, NULL);
@@ -175,29 +169,54 @@ int WasapiRead(WasapiCap* Cap, unsigned char* Buf, int Bytes)
 {
     int total = 0;
 
-    if (!Cap) return 0;
+    if (!Cap || !Cap->Capture || !Cap->Fmt) return -1;
 
     while (total < Bytes) {
-        UINT32 packet = 0;
-        if (FAILED(Cap->Capture->GetNextPacketSize(&packet)) || packet == 0) {
-            if (total == 0) Sleep(5);       // 没数据，稍等再来（调用方循环）
+        UINT32  packet = 0;
+        HRESULT hr = Cap->Capture->GetNextPacketSize(&packet);
+        if (FAILED(hr)) {
+            if (total > 0) break;
+            fprintf(stderr, "wasapi: GetNextPacketSize failed 0x%08lX\n", (unsigned long)hr);
+            return -1;
+        }
+        if (packet == 0) {
+            if (total == 0) Sleep(5);       // 当前无待读包，短暂退避后由调用方继续轮询
             break;
         }
 
         BYTE*    data = NULL;
         UINT32   frames = 0;
         DWORD    flags = 0;
+        UINT32   blockAlign = Cap->Fmt->nBlockAlign;
         UINT32   bytes;
         int      want;
 
-        if (FAILED(Cap->Capture->GetBuffer(&data, &frames, &flags, NULL, NULL)))
+        hr = Cap->Capture->GetBuffer(&data, &frames, &flags, NULL, NULL);
+        if (FAILED(hr)) {
+            if (total > 0) break;
+            fprintf(stderr, "wasapi: GetBuffer failed 0x%08lX\n", (unsigned long)hr);
+            return -1;
+        }
+        if (frames == 0) {
+            Cap->Capture->ReleaseBuffer(0);
             break;
+        }
 
-        bytes = frames * Cap->Fmt->nBlockAlign;
+        bytes = frames * blockAlign;
         want  = Bytes - total;
+        if (blockAlign > 0) want -= want % (int)blockAlign;
+        if (want <= 0) {
+            // 剩余空间不足一帧，ReleaseBuffer(0) 保留该包供下次读取
+            Cap->Capture->ReleaseBuffer(0);
+            break;
+        }
         if ((int)bytes > want) {
-            // 一包超过剩余空间（不太可能，200ms 缓冲 vs 调用方大缓冲）：
-            // 只能整包取，先放一部分，剩下的丢弃（宁丢不炸）
+            if (total > 0) {
+                // 已有已读数据时不截断当前包，留待下次完整消费
+                Cap->Capture->ReleaseBuffer(0);
+                break;
+            }
+            // 单包超过整个输出缓冲时按整帧截断兜底
             bytes = (UINT32)want;
         }
 
@@ -209,8 +228,7 @@ int WasapiRead(WasapiCap* Cap, unsigned char* Buf, int Bytes)
         total += (int)bytes;
 
         Cap->Capture->ReleaseBuffer(frames);
-        if ((int)bytes < (int)(frames * Cap->Fmt->nBlockAlign)) {
-            // 丢弃没装下的尾部（理论到不了这里）
+        if ((int)bytes < (int)(frames * blockAlign)) {
             break;
         }
     }

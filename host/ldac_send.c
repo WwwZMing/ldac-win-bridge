@@ -1,18 +1,6 @@
-// ============================================================================
-//  ldac_send.c — 用户态 LDAC 发送端 v2
-// ============================================================================
-//  用户态优先架构的另一半：采集/编码/封帧/时钟全在这里，崩了只是进程退出。
-//
-//  两种模式：
-//    ldac-send.exe <file.wav> [...]        WAV 文件模式（验证链路用）
-//    ldac-send.exe --loopback [...]        WASAPI loopback：把系统正在播的
-//                                          声音实时推给耳机（产品形态）
-//  公共参数：[--addr AA:BB:CC:DD:EE:FF] [--eqmid hq|sq|mq]
-//
-//  流程：连接 \\.\LdacCtl →（loopback：先拿系统混音率作协商偏好）START
-//        → libldac 编码（每次喂 128 采样/声道，输出恒为完整帧边界）
-//        → RTP 聚包（一包装 N 个完整帧，≤ 内核 MediaMtu）→ SEND。
-// ============================================================================
+// ldac_send.c — 用户态 A2DP 音频发送端（LDAC / AAC-LC / SBC）。
+// 负责 WASAPI loopback 采集或 WAV/LATM 读取、编码、A2DP RTP 聚包、样本时钟节拍与 IOCTL 发包；
+// 采集、编码、发送分三线程运行，通过字节环与发包队列解耦。
 
 #include <windows.h>
 #include <io.h>
@@ -28,8 +16,8 @@
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "avrt.lib")
 #include "ldacBT.h"
-#include "sbc_encoder.h"        // AOSP bluedroid SBC 编码器（--codec sbc 对照实验用）
-#include "aac_latm.h"           // AAC-LC（MF 编码器）+ LATM 封帧（--codec aac）
+#include "sbc_encoder.h"        // AOSP SBC 编码器（--codec sbc）
+#include "aac_latm.h"           // Media Foundation AAC-LC + LATM 封帧（--codec aac）
 #include "wasapi_loop.h"
 
 // ------------------------------------------------------------- 全局/工具 ----
@@ -48,8 +36,7 @@ static void Die(const char* msg, unsigned long code)
     exit(1);
 }
 
-//  --log：同时写一份到文件。进程被面板/计划任务拉起时 stderr 是管道，
-//  stdio 缓冲会让日志"看起来不动"，落盘才可靠（分析脚本也直接读它）。
+// --log 镜像日志文件（每次输出立即 fflush，避免重定向管道缓冲延迟）
 static FILE* g_Log = NULL;
 
 static void LogNote(const char* fmt, ...)
@@ -146,10 +133,9 @@ static void LoadWav(const char* path, WavFile* w)
     if (w->bits != 16) Die("wav must be 16-bit", 0);
 }
 
-// ------------------------------------------- 用户态 AVDTP 模式（重构）----
-//  面板自己跑完 AVDTP 建链后，把"媒体槽位号"传进来；发送端直接用内核的
-//  L2CAP 原语发包，不再经过 IOCTL_LDAC_START / 内核的 g_MediaChan。
-//  默认 0 = 走原来的内核路径，行为完全不变。
+// ---- L2CAP 媒体发包模式 ----
+// g_MediaSlot != 0 时通过 IOCTL_LDAC_L2CAP_SEND 向指定通道槽位发包；
+// 0 表示使用内核托管的 AVDTP 媒体通道（IOCTL_LDAC_SEND）。
 static unsigned long g_MediaSlot = 0;
 static unsigned long g_MediaMtuOverride = 0;
 
@@ -178,43 +164,34 @@ typedef struct {
     HANDLE Dev;
     unsigned long MediaMtu;
     unsigned char Pkt[LDAC_SEND_MAX];
-    int Len;                    // = 12 + 已装载荷
+    int Len;                    // 当前包总字节数（RTP 头 + 可选媒体负载头 + 编码帧）
     int Frames;
-    int LastPeak;               // 最近一包 PCM 的峰值（诊断音量用）
+    int LastPeak;               // 最近一批 PCM 峰值（供状态日志输出）
     unsigned short Seq;
     unsigned int Ts;
     unsigned int Ssrc;
     int Marker;
     long long PacketsSent;
     long long BytesSent;
-    //  —— 发送节拍器 ——
-    //  读 4096B 会把 4~5 个包一次发出去（实测包间隔 3.5~27ms 抖动），sink 的
-    //  抖动缓冲被吃穿就是"一卡一卡"。这里按样本时间轴均匀发包：第 k 个包
-    //  应在 t0 + samplesSent/freq 时刻发出，早到就等，迟到就补（不回退）。
-    long long   T0;             // QueryPerformanceCounter 起点
+    // 发送节拍基准：按 t0 + samples/freq 的样本时间轴匀速发包
+    long long   T0;             // QPC 节拍起点
     long long   Qpf;
-    long long   SamplesSent;    // 已发包累计样本数
-    int         Freq;           // 协商采样率（节拍换算用）
-    int         NoMediaHdr;     // 1 = 不带那 1 字节"帧数"头（AAC 就是这种）
-    int         Pacing;         // 1 = 开启节拍
-    long        Fails;          // 连续 SEND 失败次数（链路抖动）
+    long long   SamplesSent;
+    int         Freq;           // 协商采样率
+    int         NoMediaHdr;     // 1 = 无 1 字节帧数负载头（AAC/LATM）
+    int         Pacing;         // 1 = 启用节拍
+    long        Fails;          // 连续发送失败计数
 } RtpSender;
 
-//  A2DP 媒体负载头：RTP 头之后先跟 1 个字节，低 4 位 = 本包的 codec 帧数
-//  （SBC / LDAC / Opus 都是这个规则，MPEG-2/4 AAC 用的是 AU 头，另一套）。
-//  少了这个字节，sink 会把第一帧的第一个字节当成帧数，解码全废 —— 实测
-//  两边都是"数据在流、灯也变了、就是没声"。
+// A2DP RTP 固定头（12B）与媒体负载头（1B，低 4 位为帧数，仅 SBC/LDAC 使用；AAC 直接跟 LATM）。
 #define RTP_HDR 12
 #define MEDIA_HDR 1
 
-//  一个 codec 帧等于多少采样/声道：LDAC/SBC 128，AAC-LC 1024。
-//  RTP 时间戳、发送节拍、队列积累量都必须乘以它，写死 128 会让 AAC 的时间轴
-//  只有 1/8 速（和当初 LDAC 多帧包踩的坑一模一样）。
+// 单编码帧每声道采样数（LDAC 44.1/48k 与 SBC 为 128，LDAC 88.2/96k 为 256，AAC-LC 为 1024）。
+// RTP 时间戳递增、发包节拍与队列时长换算均以此为基准。
 static int g_SamplesPerFrame = 128;
 
-//  ---- 诊断模式：直接把"别人生成的 LATM"当媒体负载发出去 ------------------
-//  用途：把"我的封帧"和"封帧以外的一切"分开。发的是 ffmpeg latmenc 生成的
-//  AudioMuxElement；如果这样也无声，问题就不在封帧上。
+// ---- 预封装 LATM 文件回放（--latm，从 LOAS 流提取 AudioMuxElement 直接发送）----
 static unsigned char* g_LatmBuf = NULL;
 static int            g_LatmLen = 0;
 static int            g_LatmPos = 0;
@@ -235,11 +212,8 @@ static int LoadLatmFile(const char* path)
     return g_LatmLen;
 }
 
-//  取下一个 AudioMuxElement（只支持 LOAS 封装：11 位同步 0x2B7 + 13 位长度）。
-//  Style（诊断组合）：
-//    0 = 只发元素（A2DP 规范写法）
-//    1 = 保留 LOAS 三字节头（0x2B7 同步 + 13 位长度）
-//   +2 = 前面再加 1 字节"帧数"头（SBC/LDAC 的传统写法）
+// 解析 LOAS 封装（11 位同步字 0x2B7 + 13 位长度）并输出下一帧。
+// bit0: 保留 3 字节 LOAS 头；bit1: 前置 1 字节媒体帧数头；0 表示标准 A2DP 裸 AudioMuxElement。
 static int g_LatmStyle = 0;
 
 static int LatmNext(unsigned char* out, int cap)
@@ -258,211 +232,429 @@ static int LatmNext(unsigned char* out, int cap)
     return total;
 }
 
-// ---------------------------------------------------------- 采集环 ------
-//  参考实现（A2DP-Windows-Bridge pipeline）的结构：
-//     capture thread → SPSC 字节环 → encode 线程 → 包环 → 发送
-//  环默认 200ms（这里 256KB ≈ 1.3s @48k/16bit/2ch），把 WASAPI 抓取的抖动
-//  全部吸收，编码线程永远不会"没数据可编"。
+// ---- 采集字节环（CapThread -> 主编码线程）----
+// 256KB（2 的幂，位掩码回绕），约 0.68s @48kHz/float32/2ch；64 位绝对读写游标由 SRWLOCK 保护。
 #define CAP_RING_BYTES (256 * 1024)
-static unsigned char  g_CapRing[CAP_RING_BYTES];
-static volatile LONG  g_CapW = 0, g_CapR = 0;      // 绝对字节计数
-static volatile LONG  g_CapStop = 0;
-static WasapiCap*     g_CapObj = NULL;
+#define CAP_RING_MASK  (CAP_RING_BYTES - 1)
+static unsigned char     g_CapRing[CAP_RING_BYTES];
+static SRWLOCK           g_CapLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_CapNotEmpty = CONDITION_VARIABLE_INIT;
+static ULONGLONG         g_CapW = 0, g_CapR = 0;
+static volatile LONG     g_CapStop = 0;
+static volatile LONG     g_CapFatal = 0;              // 1 = WASAPI 采集端点失效
+static WasapiCap*        g_CapObj = NULL;
 
-static volatile LONG  g_CapSilence = 0;   // 采集断流期间补进去的静音字节（诊断）
-static volatile LONG  g_GapMaxUs  = 0;    // 最近 100 包里最大的发包间隔（诊断，微秒）
-static LONGLONG       g_ProgStartMs = 0;  // 进程启动的 tick，用于日志时间轴
+static volatile LONGLONG g_CapSilence = 0;  // 空闲期补入的静音字节累计
+static volatile LONG     g_GapMaxUs  = 0;   // 最近 100 包最大发包间隔（us）
+static volatile LONG     g_TxMaxUs   = 0;   // 最近 100 包单次发包最大耗时（us）
+static volatile LONG     g_QMax      = 0;   // 最近 100 包发包队列峰值深度
+static LONGLONG          g_ProgStartMs = 0;
 
-//  音频线程提权：MMCSS「Pro Audio」比单纯 SetThreadPriority 稳 ——
-//  它给的是"实时优先级 + 调度配额"，开机时那一堆后台任务抢不走。
-//  MMCSS 失败就退到 HIGHEST，至少比默认高。
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4UL
+#endif
+
+static void AtomicMaxLong(volatile LONG* target, LONG val)
+{
+    LONG cur = InterlockedCompareExchange(target, 0, 0);
+    while (val > cur) {
+        LONG prev = InterlockedCompareExchange(target, val, cur);
+        if (prev == cur) break;
+        cur = prev;
+    }
+}
+
+// 抬高进程优先级并关闭 Win11 后台电源节流（EcoQoS 与忽略定时器精度），避免 Session 0 定时退化。
+static void BoostProcessForAudio(void)
+{
+    BOOL prioOk = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    PROCESS_POWER_THROTTLING_STATE pt;
+    BOOL ptOk;
+
+    memset(&pt, 0, sizeof(pt));
+    pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+                     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    pt.StateMask = 0;
+    ptOk = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof(pt));
+    LogNote("proc: HIGH_PRIORITY=%d powerThrottleOff=%d (err=%lu)\n",
+            prioOk ? 1 : 0, ptOk ? 1 : 0, ptOk ? 0UL : (unsigned long)GetLastError());
+}
+
+// 注册 MMCSS 音频任务以获取实时调度优先级与配额，失败时回退至 THREAD_PRIORITY_HIGHEST。
 static void BoostAudioThread(const wchar_t* name)
 {
     DWORD task = 0;
     HANDLE h = AvSetMmThreadCharacteristicsW((LPWSTR)name, &task);
     if (h) {
         AvSetMmThreadPriority(h, AVRT_PRIORITY_CRITICAL);
-        printf("mmcss: '%ls' ok (task=%lu)\n", name, (unsigned long)task);
+        LogNote("mmcss: '%ls' ok (task=%lu)\n", name, (unsigned long)task);
         return;
     }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    printf("mmcss: '%ls' failed (%lu), fallback HIGHEST\n", name, (unsigned long)GetLastError());
+    LogNote("mmcss: '%ls' failed (%lu), fallback HIGHEST\n", name, (unsigned long)GetLastError());
 }
-static int            g_CapFreq = 48000;  // 采集流采样率（补静音换算用）
-static int            g_CapAlign = 4;     // 采集流 block align
+static int               g_CapFreq = 48000;
+static int               g_CapAlign = 4;    // 采集帧字节对齐（channels * bytesPerSample）
 
-//  目标水位：字节环里始终留 ~200ms 音频，吸收抓取抖动
-#define CAP_TARGET_LAG_MS 200
+// 连续超过该时长未收到 WASAPI 数据包才按流速率补静音，避免正常 10ms 批次间隙误插零值。
+#define CAP_IDLE_SILENCE_MS 40
+
+static ULONGLONG CapRingQueued(void)
+{
+    ULONGLONG n;
+    AcquireSRWLockShared(&g_CapLock);
+    n = g_CapW - g_CapR;
+    ReleaseSRWLockShared(&g_CapLock);
+    return n;
+}
+
+static void CapRingTrimToLatest(ULONGLONG keepBytes)
+{
+    int align = (g_CapAlign > 0) ? g_CapAlign : 4;
+    keepBytes -= keepBytes % (ULONGLONG)align;
+    AcquireSRWLockExclusive(&g_CapLock);
+    if (g_CapW - g_CapR > keepBytes) {
+        ULONGLONG drop = (g_CapW - g_CapR) - keepBytes;
+        drop -= drop % (ULONGLONG)align;
+        g_CapR += drop;
+    }
+    ReleaseSRWLockExclusive(&g_CapLock);
+}
+
+static void CapRingWrite(const unsigned char* data, int len)
+{
+    int align = (g_CapAlign > 0) ? g_CapAlign : 4;
+    len -= len % align;
+    if (len <= 0) return;
+    if (len > CAP_RING_BYTES) {
+        data += (len - CAP_RING_BYTES);
+        len = CAP_RING_BYTES;
+        len -= len % align;
+    }
+
+    AcquireSRWLockExclusive(&g_CapLock);
+    {
+        ULONGLONG used = g_CapW - g_CapR;
+        if (used + (ULONGLONG)len > (ULONGLONG)CAP_RING_BYTES) {
+            // 环满时按整帧对齐丢弃最旧数据，保持声道与采样边界完整
+            ULONGLONG drop = (used + (ULONGLONG)len) - (ULONGLONG)CAP_RING_BYTES;
+            ULONGLONG rem = drop % (ULONGLONG)align;
+            if (rem != 0) drop += (ULONGLONG)align - rem;
+            if (drop > used) drop = used;
+            g_CapR += drop;
+        }
+        {
+            size_t off = (size_t)(g_CapW & (ULONGLONG)CAP_RING_MASK);
+            size_t first = (size_t)CAP_RING_BYTES - off;
+            if (first > (size_t)len) first = (size_t)len;
+            memcpy(g_CapRing + off, data, first);
+            if ((size_t)len > first) {
+                memcpy(g_CapRing, data + first, (size_t)len - first);
+            }
+        }
+        g_CapW += (ULONGLONG)len;
+    }
+    ReleaseSRWLockExclusive(&g_CapLock);
+    WakeConditionVariable(&g_CapNotEmpty);
+}
+
+static int CapRingRead(unsigned char* out, int cap, DWORD waitMs)
+{
+    int align = (g_CapAlign > 0) ? g_CapAlign : 4;
+    int take = 0;
+
+    AcquireSRWLockExclusive(&g_CapLock);
+    if ((g_CapW - g_CapR) < (ULONGLONG)align && waitMs > 0 && !g_stop && !g_CapStop) {
+        SleepConditionVariableSRW(&g_CapNotEmpty, &g_CapLock, waitMs, 0);
+    }
+    {
+        ULONGLONG avail = g_CapW - g_CapR;
+        if (avail > (ULONGLONG)cap) avail = (ULONGLONG)cap;
+        take = (int)avail;
+        take -= take % align;
+        if (take > 0) {
+            size_t off = (size_t)(g_CapR & (ULONGLONG)CAP_RING_MASK);
+            size_t first = (size_t)CAP_RING_BYTES - off;
+            if (first > (size_t)take) first = (size_t)take;
+            memcpy(out, g_CapRing + off, first);
+            if ((size_t)take > first) {
+                memcpy(out + first, g_CapRing, (size_t)take - first);
+            }
+            g_CapR += (ULONGLONG)take;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_CapLock);
+    return take;
+}
 
 static DWORD WINAPI CapThread(LPVOID p)
 {
-    static unsigned char buf[8192];
-    BoostAudioThread(L"Pro Audio");
-    LARGE_INTEGER qpf, t0, now;
-    long long written = 0, lag;
+    static unsigned char buf[32768];    // ~85ms @48kHz/float32/2ch
+    LARGE_INTEGER qpf, lastDataQpc, silStartQpc, now;
+    LONGLONG      idleTicks;
+    LONGLONG      silBytesSent = 0;
+    int           inIdle = 0;
     (void)p;
 
+    BoostAudioThread(L"Pro Audio");
     QueryPerformanceFrequency(&qpf);
-    QueryPerformanceCounter(&t0);
-    lag = (long long)CAP_TARGET_LAG_MS * g_CapFreq * g_CapAlign / 1000;
+    QueryPerformanceCounter(&lastDataQpc);
+    silStartQpc = lastDataQpc;
+    idleTicks = (qpf.QuadPart * CAP_IDLE_SILENCE_MS) / 1000;
 
     while (!g_CapStop && !g_stop)
     {
-        int got = WasapiRead(g_CapObj, buf, sizeof(buf));
-        LONG w, r;
-        long long target;
-
-        //  水位控制：按墙钟算出"现在累计应该有多少字节"，实际写进去的少了就补。
-        //  只认总量，不认单次读取结果 —— 否则同一段时间会被真实数据和静音算两遍。
+        int got = WasapiRead(g_CapObj, buf, (int)sizeof(buf));
         QueryPerformanceCounter(&now);
-        target = (now.QuadPart - t0.QuadPart) * (long long)g_CapFreq * g_CapAlign
-               / qpf.QuadPart + lag;
 
-        if (got <= 0)
+        if (got < 0) {
+            LogNote("wasapi: capture device invalidated/failed, exiting for restart\n");
+            InterlockedExchange(&g_CapFatal, 1);
+            InterlockedExchange(&g_stop, 1);
+            break;
+        }
+
+        if (got > 0) {
+            lastDataQpc = now;
+            inIdle = 0;
+            silBytesSent = 0;
+            CapRingWrite(buf, got);
+            continue;
+        }
+
+        // 无新包时等待超过空闲阈值后，再按实际流速率精确补齐静音字节
+        if (now.QuadPart - lastDataQpc.QuadPart < idleTicks) {
+            continue;
+        }
+
+        if (!inIdle) {
+            inIdle = 1;
+            silStartQpc = now;
+            silBytesSent = 0;
+        }
+
         {
-            //  采集端没数据：播放器暂停 / 引擎空闲 / 端点重建。
-            //  接收端缓冲只有几百毫秒，干等就是"滋滋 -> 静音"；更糟的是发送端
-            //  取不到包会整条链路停顿，恢复时再暴冲追帧。补静音就完全没有这些。
-            long long shortfall = target - written;
-            if (shortfall < g_CapAlign) { Sleep(1); continue; }
-            got = (int)(shortfall > (long long)sizeof(buf) ? (long long)sizeof(buf) : shortfall);
+            LONGLONG elapsed = now.QuadPart - silStartQpc.QuadPart;
+            LONGLONG bytesPerSec = (LONGLONG)g_CapFreq * (LONGLONG)g_CapAlign;
+            LONGLONG secs = elapsed / qpf.QuadPart;
+            LONGLONG rem  = elapsed % qpf.QuadPart;
+            LONGLONG target = secs * bytesPerSec + (rem * bytesPerSec) / qpf.QuadPart;
+            LONGLONG shortfall = target - silBytesSent;
+
+            if (shortfall < (LONGLONG)g_CapAlign) {
+                Sleep(1);
+                continue;
+            }
+            got = (int)(shortfall > (LONGLONG)sizeof(buf) ? (LONGLONG)sizeof(buf) : shortfall);
             got -= got % g_CapAlign;
-            if (got <= 0) { Sleep(1); continue; }
+            if (got <= 0) {
+                Sleep(1);
+                continue;
+            }
             memset(buf, 0, (size_t)got);
-            InterlockedExchangeAdd(&g_CapSilence, got);
+            silBytesSent += got;
+            InterlockedExchangeAdd64(&g_CapSilence, (LONGLONG)got);
+            CapRingWrite(buf, got);
         }
-        written += got;
-        w = g_CapW;
-        r = g_CapR;
-        if ((LONG)(w - r) + got > CAP_RING_BYTES) {
-            g_CapR = w - (CAP_RING_BYTES - got);   // 溢出：丢最旧
-            r = g_CapR;
-        }
-        {
-            int off = (int)(w % CAP_RING_BYTES);
-            int first = CAP_RING_BYTES - off;
-            if (first > got) first = got;
-            memcpy(g_CapRing + off, buf, (size_t)first);
-            if (got > first) memcpy(g_CapRing, buf + first, (size_t)(got - first));
-        }
-        g_CapW = w + got;
     }
     return 0;
 }
 
-// ---------------------------------------------------------- 发包队列 ----
-//  采集线程（生产者）把编码好的整包塞进队列，发包线程（消费者）按样本
-//  时间轴匀速取出并下发。队列里预存 120ms 音频，吸收 WASAPI 抓取抖动。
+// ---- 发包队列（主编码线程 -> SenderThread，SRWLOCK 保护环形队列）----
 #define QCAP 256
 typedef struct {
     int   Len;
     int   Frames;
-    unsigned char Data[800];
+    unsigned char Data[LDAC_SEND_MAX];
 } QPkt;
 
-static QPkt         g_Q[QCAP];
-static volatile LONG g_QH = 0, g_QT = 0;      // [H, T) 区间
+static QPkt          g_Q[QCAP];
+static SRWLOCK       g_QLock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_QNotEmpty = CONDITION_VARIABLE_INIT;
+static int           g_QH = 0, g_QT = 0;      // 有效区间 [H, T)，在 g_QLock 下访问
 static volatile LONG g_ProdDone = 0;
 static volatile LONG g_QStop = 0;
 static volatile LONG g_SendErr = 0;
-//  真正交到驱动手里的包数（RtpFlush 里的 PacketsSent 只是"入队"数，两者差很大）
-static volatile LONG g_SentOk = 0;
+static volatile LONG g_SendFatal = 0;
+static volatile LONG g_SentOk = 0;            // 实际发送成功的包数（区别于入队计数）
+static volatile LONG g_DroppedPkts = 0;
 
-static int QueuedCount(void) { return (int)((g_QT - g_QH + QCAP) % QCAP); }
+static int QueuedCountLocked(void) { return (g_QT - g_QH + QCAP) % QCAP; }
 
-static int QueuedSamples(void)
+static int QueuedCount(void)
 {
-    int n = QueuedCount(), i, s = 0;
-    for (i = 0; i < n; i++) s += g_Q[(g_QH + i) % QCAP].Frames * g_SamplesPerFrame;
-    return s;
+    int n;
+    AcquireSRWLockShared(&g_QLock);
+    n = QueuedCountLocked();
+    ReleaseSRWLockShared(&g_QLock);
+    return n;
 }
 
 static void QueuePut(const RtpSender* r)
 {
-    while (((g_QT + 1) % QCAP) == g_QH && !g_QStop) Sleep(1);   // 队列满则等
-    if (g_QStop) return;
-    g_Q[g_QT].Len = r->Len;
-    g_Q[g_QT].Frames = r->Frames;
-    memcpy(g_Q[g_QT].Data, r->Pkt, (size_t)r->Len);
-    g_QT = (g_QT + 1) % QCAP;
+    if (r->Len <= 0 || r->Len > LDAC_SEND_MAX) return;
+    for (;;) {
+        if (g_QStop || g_stop) return;
+        AcquireSRWLockExclusive(&g_QLock);
+        if (((g_QT + 1) % QCAP) != g_QH) {
+            g_Q[g_QT].Len = r->Len;
+            g_Q[g_QT].Frames = r->Frames;
+            memcpy(g_Q[g_QT].Data, r->Pkt, (size_t)r->Len);
+            g_QT = (g_QT + 1) % QCAP;
+            ReleaseSRWLockExclusive(&g_QLock);
+            WakeConditionVariable(&g_QNotEmpty);
+            return;
+        }
+        ReleaseSRWLockExclusive(&g_QLock);
+        Sleep(1);
+    }
 }
 
-//  —— 发送线程 ——
-//  每次 DeviceIoControl(IOCTL_LDAC_SEND) 都要等 BRB 完成才返回（内核同步写），
-//  控制器队列一满就阻塞十几毫秒。放在编码循环里 = 直接变成包间隔抖动。
-//  这里改成：编码侧只管入队，发送侧按样本时间轴匀速取包、阻塞也只堵在自己身上。
+// ---- 发送线程 ----
+// 同步 IOCTL 发包可能因射频或控制器排队阻塞，故独立线程消费队列；
+// 使用高精度可等待定时器按样本时间轴匀速发包，拥塞超限时裁剪积压并重对齐时钟。
+#define SENDER_PREBUFFER_MS     60
+#define SENDER_BACKLOG_MAX_MS   450
+#define SENDER_BACKLOG_TRIM_MS  120
+
 static DWORD WINAPI SenderThread(LPVOID p)
 {
     RtpSender* r = (RtpSender*)p;
     long long  samples = 0;
     LONGLONG   lastSendQpc = 0;
+    QPkt       cur;
+    int        freq = (r->Freq > 0) ? r->Freq : 48000;
+    HANDLE     hWaitTimer = CreateWaitableTimerExW(
+                    NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     BoostAudioThread(L"Pro Audio");
 
-    while (!g_QStop)
+    while (!g_QStop && !g_stop)
     {
-        LARGE_INTEGER now;
+        LARGE_INTEGER now, txStart, txEnd;
         long long due;
-        QPkt* pk;
+        int hasPkt = 0;
+        int droppedNow = 0;
+        int qDepth = 0;
 
-        if (g_QH == g_QT) { Sleep(1); continue; }
+        // 空队列时在条件变量上等待入队唤醒
+        AcquireSRWLockExclusive(&g_QLock);
+        if (g_QH == g_QT && !g_QStop && !g_stop) {
+            SleepConditionVariableSRW(&g_QNotEmpty, &g_QLock, 10, 0);
+        }
+        qDepth = QueuedCountLocked();
+        ReleaseSRWLockExclusive(&g_QLock);
+        if (qDepth == 0) continue;
 
-        due = r->T0 + (samples * r->Qpf) / (r->Freq > 0 ? r->Freq : 48000);
+        due = r->T0 + (samples / freq) * r->Qpf + ((samples % freq) * r->Qpf) / freq;
         QueryPerformanceCounter(&now);
         if (now.QuadPart < due) {
             long long waitUs = ((due - now.QuadPart) * 1000000) / r->Qpf;
-            if (waitUs > 1500) Sleep(1);
-            else Sleep(0);
-            continue;
-        }
-
-        //  积压超过 ~190ms：链路喂不动，丢最旧保低延迟
-        if (QueuedCount() > 40) g_QH = (g_QH + 1) % QCAP;
-
-        pk = &g_Q[g_QH];
-        {
-            DWORD br;
-            if (!SendPacket(r->Dev, pk->Data, (int)pk->Len)) {
-                //  链路短暂不在 STREAMING（对端休眠 / keeper 正在重建）时 SEND 会返回
-                //  INVALID_DEVICE_STATE。以前这里直接 ExitProcess，结果是"链路一抖，
-                //  发送端就没了，声音再也不回来"。现在只丢包、等链路回来，
-                //  恢复时把节拍基准重置，避免暴冲追帧。
-                DWORD err = GetLastError();
-                r->Fails++;
-                if ((r->Fails % 100) == 1) {
-                    LogNote("SEND failed err=%lu (consecutive=%ld), waiting for link\n",
-                            err, (long)r->Fails);
+            if (waitUs > 350) {
+                if (hWaitTimer != NULL) {
+                    LARGE_INTEGER rel;
+                    rel.QuadPart = -(waitUs * 10LL);   // 100ns 相对到期时间
+                    if (SetWaitableTimerEx(hWaitTimer, &rel, 0, NULL, NULL, NULL, 0)) {
+                        WaitForSingleObject(hWaitTimer, 50);
+                    } else {
+                        Sleep(1);
+                    }
+                } else {
+                    Sleep(waitUs > 1500 ? 1 : 0);
                 }
-                if (r->Fails > 2000) {
-                    LogNote("SEND failed %ld times in a row, giving up\n", (long)r->Fails);
-                    ExitProcess(3);
-                }
-                InterlockedExchange(&g_SendErr, (LONG)err);
-                Sleep(2);
                 continue;
             }
-            InterlockedIncrement(&g_SentOk);
-            //  发包间隔诊断：把最近 100 包里的最大值记下来，日志里能看到
-            //  "被调度挤开" 与 "队列空等" 的差别（值就是最坏一次的间隔）。
-            {
-                LARGE_INTEGER tsn;
-                QueryPerformanceCounter(&tsn);
-                if (lastSendQpc) {
-                    long long us = (tsn.QuadPart - lastSendQpc) * 1000000 / r->Qpf;
-                    if (us > g_GapMaxUs) g_GapMaxUs = (LONG)us;
+            // 距目标时刻 <= 350us 时直接发送，避免短时自旋浪费 CPU 与 MMCSS 配额
+        }
+
+        // 按样本时长换算队列上限；持续拥塞超过 SENDER_BACKLOG_MAX_MS 时裁剪至 TRIM 并重对齐 T0
+        AcquireSRWLockExclusive(&g_QLock);
+        {
+            int qn = QueuedCountLocked();
+            AtomicMaxLong(&g_QMax, (LONG)qn);
+            if (qn > 0) {
+                int pktSamples = (g_Q[g_QH].Frames > 0)
+                                     ? (g_Q[g_QH].Frames * g_SamplesPerFrame)
+                                     : (2 * g_SamplesPerFrame);
+                int maxQ = (int)(((long long)SENDER_BACKLOG_MAX_MS * freq) / (1000LL * pktSamples));
+                int trimQ = (int)(((long long)SENDER_BACKLOG_TRIM_MS * freq) / (1000LL * pktSamples));
+                if (maxQ < 24) maxQ = 24;
+                if (maxQ > QCAP - 16) maxQ = QCAP - 16;
+                if (trimQ < 8) trimQ = 8;
+                if (trimQ >= maxQ) trimQ = maxQ / 2;
+
+                if (qn > maxQ) {
+                    while (qn > trimQ) {
+                        g_QH = (g_QH + 1) % QCAP;
+                        qn--;
+                        droppedNow++;
+                    }
                 }
-                lastSendQpc = tsn.QuadPart;
-            }
-            if (r->Fails > 0) {
-                LARGE_INTEGER now2;
-                QueryPerformanceCounter(&now2);
-                r->T0 = now2.QuadPart - (samples * r->Qpf) / (r->Freq > 0 ? r->Freq : 48000);
-                LogNote("link back after %ld failed sends, pacing resynced\n", (long)r->Fails);
-                r->Fails = 0;
+                if (qn > 0) {
+                    cur = g_Q[g_QH];
+                    hasPkt = 1;
+                }
             }
         }
-        samples += (long long)pk->Frames * g_SamplesPerFrame;
-        g_QH = (g_QH + 1) % QCAP;
+        ReleaseSRWLockExclusive(&g_QLock);
+
+        if (droppedNow > 0) {
+            InterlockedExchangeAdd(&g_DroppedPkts, droppedNow);
+            QueryPerformanceCounter(&now);
+            r->T0 = now.QuadPart - ((samples / freq) * r->Qpf + ((samples % freq) * r->Qpf) / freq);
+        }
+
+        if (!hasPkt) continue;
+
+        QueryPerformanceCounter(&txStart);
+        if (!SendPacket(r->Dev, cur.Data, cur.Len)) {
+            DWORD err = GetLastError();
+            r->Fails++;
+            if ((r->Fails % 50) == 1) {
+                LogNote("SEND failed err=%lu (consecutive=%ld), waiting for link\n",
+                        err, (long)r->Fails);
+            }
+            // 连续失败超限后退出，交由上层服务按最新链路参数重新拉起
+            if (r->Fails > 300) {
+                LogNote("SEND failed %ld times in a row, giving up\n", (long)r->Fails);
+                InterlockedExchange(&g_SendFatal, 1);
+                InterlockedExchange(&g_stop, 1);
+                break;
+            }
+            InterlockedExchange(&g_SendErr, (LONG)err);
+            Sleep(3);
+            continue;
+        }
+        QueryPerformanceCounter(&txEnd);
+
+        // 仅在发包成功后出队并推进样本时间轴
+        AcquireSRWLockExclusive(&g_QLock);
+        if (g_QH != g_QT) g_QH = (g_QH + 1) % QCAP;
+        ReleaseSRWLockExclusive(&g_QLock);
+
+        InterlockedIncrement(&g_SentOk);
+        {
+            long long txUs = (txEnd.QuadPart - txStart.QuadPart) * 1000000 / r->Qpf;
+            AtomicMaxLong(&g_TxMaxUs, (LONG)txUs);
+            if (lastSendQpc) {
+                long long us = (txEnd.QuadPart - lastSendQpc) * 1000000 / r->Qpf;
+                AtomicMaxLong(&g_GapMaxUs, (LONG)us);
+            }
+            lastSendQpc = txEnd.QuadPart;
+        }
+        if (r->Fails > 0) {
+            LARGE_INTEGER now2;
+            QueryPerformanceCounter(&now2);
+            r->T0 = now2.QuadPart - ((samples / freq) * r->Qpf + ((samples % freq) * r->Qpf) / freq);
+            LogNote("link back after %ld failed sends, pacing resynced\n", (long)r->Fails);
+            r->Fails = 0;
+        }
+        samples += (long long)cur.Frames * g_SamplesPerFrame;
     }
+    if (hWaitTimer != NULL) CloseHandle(hWaitTimer);
     return 0;
 }
 
@@ -470,15 +662,9 @@ static void RtpFlush(RtpSender* r)
 {
     if (r->Frames == 0) return;
 
-    //  ⚠ 只有 SBC/LDAC 这类 codec 在 RTP 之后跟一个"本包帧数"字节。
-    //  MPEG-2/4 AAC 没有这个字节：RTP 之后直接就是 LATM AudioMuxElement。
-    //  证据：iPhone 的 A2DP AAC 抓包（SO 35915317）RTP 头之后紧接
-    //  47 fc 00 00 b0 90 80 03，逐字段解出 useSameStreamMux=0 /
-    //  audioMuxVersion=1 / ascLen=22 —— 前面没有帧数字节。
-    //  多写这一个字节，对端会把 0x01 当成 LATM 的第一个字节，从第 4 位起全错位，
-    //  表现就是"协商全 Accept、灯变色、一个音符都不出"。
+    // SBC/LDAC 在 RTP 头后携带 1 字节帧数负载头；AAC/LATM 无此字节，RTP 头后直接跟 AudioMuxElement
     if (!r->NoMediaHdr) {
-        r->Pkt[RTP_HDR] = (unsigned char)(r->Frames & 0x0F);   /* 媒体负载头 */
+        r->Pkt[RTP_HDR] = (unsigned char)(r->Frames & 0x0F);
     }
 
     r->Pkt[0] = 0x80;                                        /* V=2 P=0 X=0 CC=0 */
@@ -493,19 +679,18 @@ static void RtpFlush(RtpSender* r)
     r->Pkt[9]  = (unsigned char)((r->Ssrc >> 16) & 0xFF);
     r->Pkt[10] = (unsigned char)((r->Ssrc >> 8) & 0xFF);
     r->Pkt[11] = (unsigned char)(r->Ssrc & 0xFF);
-    //  ⚠ 这里**绝对不能**再写 r->Pkt[RTP_HDR]：上面那个 if 已经处理过了。
-    //  原来这里留着一行无条件写入，结果每加完保护又把它盖回去 ——
-    //  表现就是"元素第一个字节被替换成帧数 0x01"，抓包逐字节对比才看得见
-    //  （RTP 负载 01 FC 00 00 ... vs 我编的 47 FC 00 00 ...）。
 
     if ((r->PacketsSent % 100) == 0) {
-        LogNote("[pkt %lld] peak=%d frames=%d len=%d fill=%ld t=%lld gap=%ld\n",
+        LogNote("[pkt %lld] peak=%d frames=%d len=%d fill=%lld t=%lld gap=%ld tx=%ld q=%ld drop=%ld\n",
                 (long long)r->PacketsSent, r->LastPeak, r->Frames, r->Len,
-                (long)g_CapSilence,
+                (long long)InterlockedCompareExchange64(&g_CapSilence, 0, 0),
                 (long long)(GetTickCount64() - (ULONGLONG)g_ProgStartMs),
-                (long)InterlockedExchange(&g_GapMaxUs, 0));
+                (long)InterlockedExchange(&g_GapMaxUs, 0),
+                (long)InterlockedExchange(&g_TxMaxUs, 0),
+                (long)InterlockedExchange(&g_QMax, 0),
+                (long)InterlockedCompareExchange(&g_DroppedPkts, 0, 0));
     }
-    QueuePut(r);            // 交给发送线程，绝不在编码循环里阻塞
+    QueuePut(r);
 
     r->Seq++;
     r->Ts += (unsigned)(g_SamplesPerFrame * r->Frames);
@@ -516,10 +701,7 @@ static void RtpFlush(RtpSender* r)
     r->Frames = 0;
 }
 
-//  frames = 这段数据里包含的 **LDAC 帧数**（不是调用次数）。
-//  libldac 一次 ldacBT_encode 可能吐出整包（多帧），RTP 时间戳必须按真实
-//  帧数推进，否则每包只前进 128 样本而实际装了 768 样本 —— 设备的时间轴
-//  只有 1/6 速，抖动缓冲直接失效，表现为"数据在流但完全没声"。
+// 追加编码帧到当前 RTP 包（超出 MediaMtu 先冲刷）；frames 必须为实际编码帧数以正确推进 RTP 时间戳。
 static void RtpAppend(RtpSender* r, const unsigned char* frame, int frameSz, int frames)
 {
     if (r->Len + frameSz > (int)r->MediaMtu) RtpFlush(r);
@@ -537,14 +719,14 @@ int main(int argc, char** argv)
     unsigned char addr[6];
     int haveAddr = 0;
     int eqmid = LDACBT_EQMID_HQ;
-    const char* matchName = NULL;   // --match: 按端点名字子串选采集源
-    const char* logPath = NULL;     // --log: 输出写文件并脱离控制台（计划任务用）
-    int probeRate = 0;              // --probe-rate: 只报混音率后退出
-    double gain = 1.0;              // --gain：编码前数字增益（限幅）
-    int useSbc = 0;                 // --codec sbc：走 SBC 通路（对照实验）
-    int useAac = 0;                 // --codec aac：走 AAC-LC + LATM 通路
-    int forceRate = 0;              // --rate <hz>：强制协商采样率（诊断用）
-    const char* latmPath = NULL;    // --latm <file>：直接发现成的 LATM 元素（诊断用）
+    const char* matchName = NULL;   // --match: 按端点名称子串选择采集源
+    const char* logPath = NULL;     // --log: 日志镜像文件路径
+    int probeRate = 0;              // --probe-rate: 仅探测混音采样率并退出
+    double gain = 1.0;              // --gain: 编码前数字增益（带限幅）
+    int useSbc = 0;                 // --codec sbc
+    int useAac = 0;                 // --codec aac
+    int forceRate = 0;              // --rate <hz>: 指定协商采样率
+    const char* latmPath = NULL;    // --latm <file>: 直接回放 LOAS/LATM 文件
     int latmMode = 0;
     AacLatm* aac = NULL;
     static SBC_ENC_PARAMS sbc;
@@ -553,6 +735,9 @@ int main(int argc, char** argv)
 
     HANDLE_LDAC_BT hLdac = NULL;
     HANDLE hDev = INVALID_HANDLE_VALUE;
+    HANDLE hCapThread = NULL;
+    HANDLE hSendThread = NULL;
+    int    timerBoosted = 0;
     WasapiCap* cap = NULL;
     LDAC_STATUS st;
     DWORD bytesRet;
@@ -560,14 +745,18 @@ int main(int argc, char** argv)
     int freq = 0, cm = 0;
     unsigned mixRate = 0;
     unsigned char enc[8192];
-    unsigned char s16[8192];
-    unsigned char acc[1 << 16];         /* PCM 累积缓冲（S16 立体声） */
-    int accLen = 0;
+    unsigned char s16[16384];
+    unsigned char acc[1 << 16];         /* PCM 累积缓冲（S32 或 S16 立体声） */
+    int accPos = 0;                     /* 已消费读游标（避免每帧 memmove） */
+    int accLen = 0;                     /* 已写入总长度（有效区间 [accPos, accLen)） */
     unsigned capBits = 16;              /* loopback 混音格式位深 */
+    int ldacUseS32 = 0;                 /* 1 = float32 混音直转 32-bit S32 喂给 libldac */
+    int encFrameBytes = 512;            /* 单次编码输入字节数（AAC=4096, LDAC-S32=1024, 其余=512） */
+    int encSampleBytes = 2;             /* 累积缓冲单声道采样字节数（S32=4, S16=2） */
     RtpSender snd;
     long long framesOut = 0;
     int rc;
-    LARGE_INTEGER qpf, t0, now;
+    LARGE_INTEGER qpf, t0;
     WavFile wav;
     int wavMode;
 
@@ -611,11 +800,8 @@ int main(int argc, char** argv)
         } else if (!strcmp(argv[i], "--log") && i + 1 < argc) {
             logPath = argv[++i];
         } else if (!strcmp(argv[i], "--probe-rate")) {
-            //  只报采集端点的混音率就退出：面板要用它决定 AVDTP 协商哪个采样率。
-            //  这个模式**不碰驱动**（驱动可能还没装/没加载）。
             probeRate = 1;
         } else if (!strcmp(argv[i], "--media-slot") && i + 1 < argc) {
-            //  用户态 AVDTP：面板已建链，按槽位发包；不再走内核 START。
             g_MediaSlot = strtoul(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--media-mtu") && i + 1 < argc) {
             g_MediaMtuOverride = strtoul(argv[++i], NULL, 0);
@@ -650,39 +836,27 @@ int main(int argc, char** argv)
     }
     if (!unloadOnly && wavMode && loopback) Die("--loopback and wav file are mutually exclusive", 0);
 
-    //  单实例：服务、面板、手工调试都可能同时拉起一个。两个流同时往一个 sink
-    //  发包 = 序号/时间戳互相踩，实测就是"滋滋"。用一个全局互斥挡住，
-    //  谁先起谁干活，后来的直接退出（服务会看到退出码，日志里有记录）。
+    // 全局单实例互斥，防止多发送端并发写入同一 A2DP 通道导致 RTP 序号冲突
     {
         HANDLE hOne = CreateMutexA(NULL, FALSE, "Global\\LdacSendSingle");
         if (hOne != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
             fprintf(stderr, "another ldac-send is already running; exiting\n");
             return 3;
         }
-        // 句柄故意不关：进程退出时由系统回收，互斥随之释放
+        // 进程退出时由系统自动释放句柄
     }
 
-    //  --log：把 stdout/stderr 落到文件，然后**释放控制台**。
-    //  计划任务用 cmd /c 跑会带一个黑窗口，那个窗口一被关掉进程就死
-    //  （实测现象："黑窗口不显示就没声音"）。FreeConsole 之后没有窗口可关，
-    //  进程只受任务/进程管理影响。
-    //  关于"黑窗口"：那是计划任务用 cmd /c 在交互会话里跑出来的控制台，
-    //  关掉它等于杀掉进程（实测现象："黑窗口不显示就没声音"）。
-    //  正解不是让 exe 自己重绑 stdout（试过 _dup2/freopen：stdout 能写、
-    //  stderr 全丢，而 [pkt] 日志正好走 stderr），而是让任务跑在 **SYSTEM/session 0**
-    //  —— 那里根本不创建可见控制台，配合 cmd 重定向照样有日志。
     if (logPath != NULL) {
         g_Log = fopen(logPath, "w");
         if (g_Log == NULL) {
             fprintf(stderr, "cannot open log '%s'\n", logPath);
         }
-        //  不做 setvbuf：MSVC 下传 NULL 缓冲 + size 0 会触发非法参数处理器，
-        //  进程直接 0xC0000409 终止。LogNote 每行 fflush 已经够可靠。
+        // 依赖 LogNote 逐行 fflush；不调用 setvbuf(NULL, 0) 以避免 MSVC 参数校验异常
     }
 
     SetConsoleCtrlHandler(CtrlHandler, TRUE);
 
-    //  --probe-rate：只探测混音率，不打开驱动。输出一行 "RATE <hz>"。
+    // --probe-rate：仅探测混音率并输出 "RATE <hz>"，不打开驱动
     if (probeRate) {
         unsigned pch, pbits;
         if (WasapiStartMatch(matchName, &cap, &mixRate, &pch, &pbits) != 0)
@@ -719,18 +893,18 @@ int main(int argc, char** argv)
     printf("driver: state=%ld lastErr=0x%08lX mediaMtu=%lu\n",
            st.State, (unsigned long)st.LastError, st.MediaMtu);
 
-    // ---- 采集源（loopback 先行：混音率要当协商偏好传下去）------------------
+    // ---- 采集源（loopback 先获取系统混音率，作为 AVDTP 协商偏好）----
     if (loopback) {
         unsigned ch, bits;
         if (WasapiStartMatch(matchName, &cap, &mixRate, &ch, &bits) != 0)
             Die("WasapiStartMatch", 0);
-        //  采集线程：持续把系统声音灌进字节环，编码/发送按自己的节拍取
         g_CapObj = cap;
         g_CapStop = 0;
+        g_CapFatal = 0;
         g_CapFreq = (int)mixRate;
         g_CapAlign = (int)(2 * (bits / 8));
         capBits = bits;
-        CreateThread(NULL, 0, CapThread, NULL, 0, NULL);
+        hCapThread = CreateThread(NULL, 0, CapThread, NULL, 0, NULL);
         printf("wasapi loopback: mix = %u Hz / %u ch / %u-bit %s\n",
                mixRate, ch, bits, bits == 32 ? "float" : "pcm");
         switch (mixRate) {
@@ -738,7 +912,7 @@ int main(int argc, char** argv)
         case 88200: i = LDAC_RATE_88200; break;
         case 48000: i = LDAC_RATE_48000; break;
         case 44100: i = LDAC_RATE_44100; break;
-        default:    i = 0; break;        /* 混音率不在 LDAC 集内 → 不带偏好 */
+        default:    i = 0; break;        /* 不在 LDAC 采样率集合内，不指定偏好 */
         }
         if (i == 0) {
             fprintf(stderr,
@@ -751,7 +925,7 @@ int main(int argc, char** argv)
 
     // ---- 建流 -------------------------------------------------------------
     if (g_MediaSlot != 0) {
-        //  用户态 AVDTP 模式：链路是面板建的，内核状态还是 IDLE，别去 START。
+        // 用户态已完成 AVDTP 建链，跳过内核 IOCTL_LDAC_START
         if (g_MediaMtuOverride) st.MediaMtu = g_MediaMtuOverride;
         printf("user-mode AVDTP: media slot=%lu mtu=%lu (kernel START skipped)\n",
                g_MediaSlot, st.MediaMtu);
@@ -760,10 +934,9 @@ int main(int argc, char** argv)
         memset(&req, 0, sizeof(req));
         if (haveAddr) memcpy(req.Addr, addr, 6);
         if (loopback && !haveAddr) {
-            /* 地址走注册表/默认；RateBit 由调用方偏好填充 */
+            /* 地址由驱动配置决定，仅填充 RateBit 偏好 */
         }
-        //  --rate 强制协商采样率（诊断用）：某些 sink 的 AAC 解码器只认 44.1k，
-        //  而它能力集里两档都声明了，光看协商结果是看不出来的。
+        // 优先采用 --rate 指定采样率，否则以 loopback 混音率作为协商偏好
         if (forceRate == 44100)      req.RateBit = LDAC_RATE_44100;
         else if (forceRate == 48000) req.RateBit = LDAC_RATE_48000;
         else if (forceRate == 88200) req.RateBit = LDAC_RATE_88200;
@@ -784,7 +957,12 @@ int main(int argc, char** argv)
             fprintf(stderr, "START failed: GetLastError=%lu driverLastErr=0x%08lX\n",
                     GetLastError(), (unsigned long)st.LastError);
             fprintf(stderr, "check log: C:\\Users\\Public\\ldac-probe.log\n");
-            if (cap) g_CapStop = 1; Sleep(60); WasapiStop(cap);
+            if (cap) {
+                g_CapStop = 1;
+                if (hCapThread) { WaitForSingleObject(hCapThread, 2000); CloseHandle(hCapThread); }
+                WasapiStop(cap);
+            }
+            CloseHandle(hDev);
             return 1;
         }
         if (!DeviceIoControl(hDev, IOCTL_LDAC_STATUS, NULL, 0,
@@ -829,26 +1007,31 @@ int main(int argc, char** argv)
             "       The sink doesn't support the mix rate. Set the sink's default\n"
             "       format to 16bit/%u Hz in mmsys.cpl, or accept mismatch is fatal here.\n",
             mixRate, freq, mixRate);
-        DeviceIoControl(hDev, IOCTL_LDAC_STOP, NULL, 0, NULL, 0, &bytesRet, NULL);
-        g_CapStop = 1; Sleep(60); WasapiStop(cap);
+        if (g_MediaSlot == 0) {
+            DeviceIoControl(hDev, IOCTL_LDAC_STOP, NULL, 0, NULL, 0, &bytesRet, NULL);
+        }
+        g_CapStop = 1;
+        if (hCapThread) { WaitForSingleObject(hCapThread, 2000); CloseHandle(hCapThread); }
+        WasapiStop(cap);
+        CloseHandle(hDev);
         return 1;
     }
 
     // ---- 编码器 -----------------------------------------------------------
-    g_SamplesPerFrame = useAac ? AAC_LATM_FRAME_SAMPLES : 128;
+    // LDAC 规范：44.1/48kHz 每帧 128 采样，88.2/96kHz 每帧 256 采样；AAC-LC 恒为 1024。
+    g_SamplesPerFrame = useAac ? AAC_LATM_FRAME_SAMPLES
+                               : ((!useSbc && freq >= 88200) ? 256 : 128);
     if (latmMode) {
-        //  不建编码器：负载直接来自文件
+        // 负载直接来自预封装 LATM 文件
     } else if (useAac) {
         char errbuf[256];
-        aac = AacLatmOpen(freq, (cm == LDAC_CH_MONO) ? 1 : 2, 128000,
-                          errbuf, (int)sizeof(errbuf));
+        int aacCh = (cm == LDACBT_CHANNEL_MODE_MONO) ? 1 : 2;
+        aac = AacLatmOpen(freq, aacCh, 128000, errbuf, (int)sizeof(errbuf));
         if (!aac) Die(errbuf, 0);
         printf("encoder: AAC-LC freq=%d ch=%d bitrate=128000 LATM mtu=%lu\n",
-               freq, (cm == LDAC_CH_MONO) ? 1 : 2, st.MediaMtu);
+               freq, aacCh, st.MediaMtu);
     } else if (useSbc) {
-        //  对照实验：SBC 48kHz / 16 blocks / 8 subbands / joint stereo / loudness。
-        //  u16BitRate 单位是 **kbps**（AOSP 实现如此），267 正好落在设备声明的
-        //  max bitpool = 38。SBC 帧长 89 字节。
+        // SBC 参数：16 blocks / 8 subbands / joint stereo / loudness，u16BitRate 单位为 kbps
         memset(&sbc, 0, sizeof(sbc));
         sbc.s16SamplingFreq     = (freq == 44100) ? SBC_sf44100 : SBC_sf48000;
         sbc.s16ChannelMode      = SBC_JOINT_STEREO;
@@ -862,48 +1045,67 @@ int main(int argc, char** argv)
         SBC_Encoder_Init(&sbc);
         printf("encoder: SBC freq=%d bitpool=%d mtu=%lu\n", freq, (int)sbc.s16BitPool, st.MediaMtu);
     } else {
-    hLdac = ldacBT_get_handle();
-    if (!hLdac) Die("ldacBT_get_handle", 0);
-    if (ldacBT_init_handle_encode(hLdac, (int)st.MediaMtu, eqmid, cm,
-                                  LDACBT_SMPL_FMT_S16, freq) != 0)
-        Die("ldacBT_init_handle_encode", (unsigned long)ldacBT_get_error_code(hLdac));
-    printf("encoder: eqmid=%d freq=%d cm=%d mtu=%lu  (Ctrl+C to stop)\n",
-           eqmid, freq, cm, st.MediaMtu);
+        hLdac = ldacBT_get_handle();
+        if (!hLdac) Die("ldacBT_get_handle", 0);
+        // 32-bit float 混音直转 S32 送入 libldac（_32BIT_FIXED_POINT），保留 24-bit+ 动态精度
+        ldacUseS32 = (!wavMode && capBits == 32) ? 1 : 0;
+        encSampleBytes = ldacUseS32 ? 4 : 2;
+        encFrameBytes  = LDACBT_ENC_LSU * 2 * encSampleBytes;   // 128 采样/声道 × 2ch × (4 或 2)
+        if (ldacBT_init_handle_encode(hLdac, (int)st.MediaMtu, eqmid, cm,
+                                      ldacUseS32 ? LDACBT_SMPL_FMT_S32 : LDACBT_SMPL_FMT_S16,
+                                      freq) != 0)
+            Die("ldacBT_init_handle_encode", (unsigned long)ldacBT_get_error_code(hLdac));
+        LogNote("encoder: LDAC fmt=%s eqmid=%d freq=%d cm=%d mtu=%lu\n",
+                ldacUseS32 ? "S32(from F32)" : "S16", eqmid, freq, cm, st.MediaMtu);
+    }
+    if (useAac) {
+        encSampleBytes = 2;
+        encFrameBytes  = AAC_LATM_FRAME_SAMPLES * 2 * 2;        // 1024 采样/声道 × 2ch × S16 = 4096B
+    } else if (useSbc) {
+        encSampleBytes = 2;
+        encFrameBytes  = 128 * 2 * 2;                           // 128 采样/声道 × 2ch × S16 = 512B
     }
 
     snd.Dev = hDev;
     snd.MediaMtu = st.MediaMtu;
+    if (snd.MediaMtu > LDAC_SEND_MAX) snd.MediaMtu = LDAC_SEND_MAX;
     snd.NoMediaHdr = (latmMode ? ((g_LatmStyle & 2) ? 0 : 1) : useAac);
-    snd.Len = RTP_HDR + (useAac ? 0 : MEDIA_HDR);
+    snd.Len = RTP_HDR + (snd.NoMediaHdr ? 0 : MEDIA_HDR);
     snd.Marker = 1;
-    //  RFC 3550：序号和时间戳必须随机初值。抓包对照微软栈是从随机值开始的
-    //  （58563 / 6047293），我们从 0 开始 —— 有些 sink 会因此判流无效。
+    // 按 RFC 3550 使用非零随机初值初始化 SSRC、序号与时间戳
     snd.Ssrc = (unsigned)GetTickCount() | 1;
     snd.Seq  = (unsigned short)(GetTickCount() * 2654435761u);
     snd.Ts   = (unsigned)(GetTickCount() * 2246822519u);
     QueryPerformanceFrequency(&qpf);
-    QueryPerformanceCounter(&t0);
-    //  Windows 默认定时器精度 15.6ms，Sleep(1) 实际会睡到 15ms —— 节拍器
-    //  一旦睡过头就是"一卡一卡"。抬到 1ms 精度。
+    // 提升进程优先级、关闭后台电源节流并锁页核心环形缓冲
+    BoostProcessForAudio();
+    VirtualLock(g_CapRing, sizeof(g_CapRing));
+    VirtualLock(g_Q, sizeof(g_Q));
+
+    // 将系统定时器粒度提升至 1ms，作为高精度可等待定时器的兜底
     timeBeginPeriod(1);
+    timerBoosted = 1;
     g_ProgStartMs = (LONGLONG)GetTickCount64();
-    //  启动预缓冲：先攒 150ms 音频再开始发，吸收开头的抓取抖动
+    // 启动预缓冲：丢弃协商期陈旧数据，蓄积最新 SENDER_PREBUFFER_MS 音频以吸收初始抖动
     if (!wavMode && !latmMode) {
-        long long need = (long long)freq * 2 * (capBits / 8) * 150 / 1000;
+        ULONGLONG need = (ULONGLONG)freq * 2 * (capBits / 8) * SENDER_PREBUFFER_MS / 1000;
         int waited = 0;
-        while ((g_CapW - g_CapR) < need && waited < 3000 && !g_stop) {
-            Sleep(10);
-            waited += 10;
+        CapRingTrimToLatest(need);
+        while (CapRingQueued() < need && waited < 3000 && !g_stop) {
+            Sleep(5);
+            waited += 5;
         }
-        printf("prebuffer: %d ms waited, %d bytes queued\n",
-               waited, (int)(g_CapW - g_CapR));
+        LogNote("prebuffer: %d ms waited, %llu bytes queued\n",
+                waited, (unsigned long long)CapRingQueued());
     }
+    // 预缓冲完成后再采样节拍起点 T0，避免启动瞬间追赶发包
+    QueryPerformanceCounter(&t0);
     snd.Pacing = 1;
     snd.Qpf = qpf.QuadPart;
     snd.T0 = t0.QuadPart;
     snd.Freq = freq;
-    CreateThread(NULL, 0, SenderThread, &snd, 0, NULL);   // 独立发送线程
-    BoostAudioThread(L"Pro Audio");                        // 编码循环跑在主线程
+    hSendThread = CreateThread(NULL, 0, SenderThread, &snd, 0, NULL);
+    BoostAudioThread(L"Pro Audio");
 
     if (wavMode) {
         printf("streaming %.1f s of audio ...\n",
@@ -912,144 +1114,170 @@ int main(int argc, char** argv)
         printf("streaming system audio (Ctrl+C to stop)...\n");
     }
 
-    // ---- 主循环：源 → S16 累积 → 512B/帧 编码 → RTP 聚包 → 发送 ----------
+    // ---- 主循环：读源 → 格式转换与累积 → 逐帧编码 → RTP 聚包入队 ----------
     for (;;) {
         unsigned char* src = NULL;
         long long availBytes = 0;
         int chunk = 4096;
         int got;
-        long long target;
 
         if (g_stop) break;
 
-        //  --latm：负载不是自己编的，而是从文件里逐个取 AudioMuxElement。
+        // --latm：直接从 LOAS 文件逐帧取出 AudioMuxElement
         if (latmMode) {
             unsigned char elem[2048];
             int n;
             while (QueuedCount() > 20 && !g_stop) Sleep(2);
             n = LatmNext(elem, (int)sizeof(elem));
             if (n < 0) Die("--latm: bad LOAS framing", 0);
-            if (n == 0) break;                  // 文件放完
+            if (n == 0) break;
             RtpAppend(&snd, elem, n, 1);
             framesOut += 1;
             continue;
         }
 
-        //  WAV 是"一次性读到底"的：不节流的话 5 秒音频在几十毫秒内全塞进队列，
-        //  发送线程为了保低延迟会丢最旧的（队列 >40 就丢），结果只有一部分真的发出去
-        //  （实测 sent=136 / queued=232），听感就是断断续续或干脆没声。
-        //  这里按队列深度节流，模拟 loopback 的"实时供给"，行为才和实际产品一致。
+        // WAV 文件读取快于实时播放，按队列深度限流以防触发发送线程拥塞裁剪
         if (wavMode) {
             while (QueuedCount() > 20 && !g_stop) Sleep(2);
         }
 
-        /* --- 取一段源数据 --- */
+        /* --- 读取源数据 --- */
         if (wavMode) {
             static long long wavPos = 0;
-            if (wavPos >= wav.bytes && accLen < (useAac ? 4096 : 512)) break;  /* 喂完且编码完 */
+            if (wavPos >= wav.bytes && (accLen - accPos) < encFrameBytes) break;
             if (wavPos < wav.bytes) {
                 if (chunk > (int)(wav.bytes - wavPos)) chunk = (int)(wav.bytes - wavPos);
                 src = wav.pcm + wavPos;
                 availBytes = chunk;
                 wavPos += chunk;
             }
-            /* 实时节拍由 RtpFlush 里的样本时间轴节拍器负责（WAV/loopback 统一） */
         } else {
-            {
-                LONG w = g_CapW, rr = g_CapR;
-                int avail2 = (int)(w - rr);
-                if (avail2 <= 0) { Sleep(1); continue; }
-                if (avail2 > (int)sizeof(s16)) avail2 = (int)sizeof(s16);
-                {
-                    int off = (int)(rr % CAP_RING_BYTES);
-                    int first = CAP_RING_BYTES - off;
-                    if (first > avail2) first = avail2;
-                    memcpy(s16, g_CapRing + off, (size_t)first);
-                    if (avail2 > first)
-                        memcpy(s16 + first, g_CapRing, (size_t)(avail2 - first));
-                }
-                g_CapR = rr + avail2;
-                got = avail2;
-            }
+            got = CapRingRead(s16, (int)sizeof(s16), 10);
+            if (got <= 0) continue;
             src = s16;
             availBytes = got;
         }
 
-        /* --- 推入累积缓冲（loopback 是 float32 时先转 S16）--- */
+        /* --- 格式转换、增益限幅、峰值统计并推入累积缓冲 --- */
         {
+            static unsigned char tmp[16384];
             const unsigned char* p = src;
             long long n = availBytes;
-            unsigned char tmp[8192];
+            int pk = 0;
+            int stereoAlign = encSampleBytes * 2;
 
-            if (!wavMode && capBits == 32) {
-                /* float32 → S16（混音格式常态） */
+            if (!wavMode && capBits == 32 && ldacUseS32) {
+                /* float32 -> S32：单遍应用增益、四舍五入限幅并统计峰值 */
+                const float* f = (const float*)src;
+                int* o = (int*)tmp;
+                long long ns = n / 4;
+                long long k;
+                for (k = 0; k < ns; k++) {
+                    double v = (double)f[k] * gain;
+                    double scaled;
+                    int iv;
+                    unsigned int mag;
+                    if (v > 1.0)  v = 1.0;
+                    if (v < -1.0) v = -1.0;
+                    scaled = v * 2147483647.0;
+                    iv = (int)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+                    o[k] = iv;
+                    mag = (iv < 0) ? (unsigned int)(-(long long)iv) : (unsigned int)iv;
+                    if ((int)(mag >> 16) > pk) pk = (int)(mag >> 16);
+                }
+                p = tmp;
+                n = ns * 4;
+            } else if (!wavMode && capBits == 32) {
+                /* float32 -> S16：单遍应用增益、四舍五入限幅并统计峰值 */
                 const float* f = (const float*)src;
                 short* o = (short*)tmp;
                 long long ns = n / 4;
                 long long k;
                 for (k = 0; k < ns; k++) {
-                    float v = f[k];
-                    if (v > 1.0f) v = 1.0f;
-                    if (v < -1.0f) v = -1.0f;
-                    o[k] = (short)(v * 32767.0f);
+                    double v = (double)f[k] * gain;
+                    double scaled;
+                    int iv, a;
+                    if (v > 1.0)  v = 1.0;
+                    if (v < -1.0) v = -1.0;
+                    scaled = v * 32767.0;
+                    iv = (int)(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+                    if (iv > 32767)  iv = 32767;
+                    if (iv < -32768) iv = -32768;
+                    o[k] = (short)iv;
+                    a = iv < 0 ? -iv : iv;
+                    if (a > pk) pk = a;
                 }
                 p = tmp;
                 n = ns * 2;
-            }
-
-            if (accLen + n > (long long)sizeof(acc)) {
-                /* 累积缓冲要满：先编码掉一部分（512 的倍数） */
-                int dropTo = (int)(sizeof(acc) - n);
-                dropTo -= dropTo % (useAac ? 4096 : 512);
-                fprintf(stderr, "warn: pcm backlog, encoding %d bytes early\n", accLen - dropTo);
-                /* 简单起见：直接丢最老的（loopback 实时流可丢；WAV 不会走到这） */
-                if (dropTo > 0) {
-                    memmove(acc, acc + (accLen - dropTo), (size_t)dropTo);
-                    accLen = dropTo;
+            } else {
+                /* 源数据为 S16（WAV 或 16-bit loopback） */
+                const short* s = (const short*)src;
+                long long ns = n / 2, k;
+                if (gain != 1.0) {
+                    short* o = (short*)tmp;
+                    for (k = 0; k < ns; k++) {
+                        double v = (double)s[k] * gain;
+                        int iv, a;
+                        if (v > 32767.0)  v = 32767.0;
+                        if (v < -32768.0) v = -32768.0;
+                        iv = (int)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
+                        o[k] = (short)iv;
+                        a = iv < 0 ? -iv : iv;
+                        if (a > pk) pk = a;
+                    }
+                    p = tmp;
                 } else {
-                    accLen = 0;
+                    for (k = 0; k < ns; k++) {
+                        int a = s[k] < 0 ? -s[k] : s[k];
+                        if (a > pk) pk = a;
+                    }
+                }
+            }
+            snd.LastPeak = pk;
+
+            /* 尾部空间不足时将有效区段压缩回缓冲起点 */
+            if (accLen + n > (long long)sizeof(acc)) {
+                int remain = accLen - accPos;
+                if (accPos > 0) {
+                    if (remain > 0) memmove(acc, acc + accPos, (size_t)remain);
+                    accPos = 0;
+                    accLen = remain;
+                }
+            }
+            if (accLen + n > (long long)sizeof(acc)) {
+                /* 压缩后仍溢出时按整帧对齐丢弃最旧数据 */
+                int dropTo = (int)(sizeof(acc) - n);
+                if (dropTo < 0) dropTo = 0;
+                dropTo -= dropTo % encFrameBytes;
+                if (dropTo > accLen) dropTo = accLen;
+                {
+                    int drop = accLen - dropTo;
+                    drop -= drop % stereoAlign;
+                    dropTo = accLen - drop;
+                    fprintf(stderr, "warn: pcm backlog, dropping %d oldest bytes\n", drop);
+                    if (dropTo > 0) {
+                        memmove(acc, acc + drop, (size_t)dropTo);
+                        accLen = dropTo;
+                    } else {
+                        accLen = 0;
+                    }
                 }
             }
             memcpy(acc + accLen, p, (size_t)n);
-
-            {   /* 记录瞬时峰值，确认送进编码器的电平 */
-                const short* s = (const short*)(acc + accLen);
-                long long ns = n / 2, k;
-                int pk = 0;
-                for (k = 0; k < ns; k++) {
-                    int a = s[k] < 0 ? -s[k] : s[k];
-                    if (a > pk) pk = a;
-                }
-                snd.LastPeak = pk;
-            }
-
-            //  数字增益：端点音量拉满仍然偏小时，从源头把电平顶起来（带限幅）
-            if (gain != 1.0) {
-                short* s = (short*)(acc + accLen);
-                long long ns = n / 2, k;
-                for (k = 0; k < ns; k++) {
-                    double v = s[k] * gain;
-                    if (v > 32767.0)  v = 32767.0;
-                    if (v < -32768.0) v = -32768.0;
-                    s[k] = (short)v;
-                }
-            }
-
             accLen += (int)n;
         }
 
-        /* --- 逐帧编码：LDAC/SBC 每帧 512B（128 采样），AAC 每帧 4096B（1024 采样） --- */
-        while (accLen >= (useAac ? 4096 : 512)) {
-            int inLen = useAac ? 4096 : 512, streamSz = 0, frameNum = 0;
+        /* --- 逐帧编码（推进读游标，避免每帧 memmove）--- */
+        while ((accLen - accPos) >= encFrameBytes) {
+            int inLen = encFrameBytes, streamSz = 0, frameNum = 0;
+            unsigned char* framePtr = acc + accPos;
 
             if (useAac) {
-                //  喂 1024 采样/声道 → 一个 AAC AU → 封成 LATM AudioMuxElement。
-                //  编码器内部会缓冲，返回值可能包含 0 个或多个元素，帧数按实际来。
-                int got = AacLatmEncode(aac, (const short*)acc, AAC_LATM_FRAME_SAMPLES,
+                // 每次输入 1024 采样/声道；MFT 内部有缓冲，产出帧数按 frameNum 实际累计
+                int got = AacLatmEncode(aac, (const short*)framePtr, AAC_LATM_FRAME_SAMPLES,
                                         enc, (int)sizeof(enc), &frameNum);
                 if (got < 0) Die("AacLatmEncode failed", (unsigned long)(-got));
-                memmove(acc, acc + 4096, (size_t)(accLen - 4096));
-                accLen -= 4096;
+                accPos += encFrameBytes;
                 if (got > 0) {
                     RtpAppend(&snd, enc, got, frameNum);
                     framesOut += frameNum;
@@ -1061,18 +1289,14 @@ int main(int argc, char** argv)
             if (useSbc) {
                 /* 一帧 SBC = 16 blocks × 8 subbands = 128 采样/声道 = 512 字节 */
                 if (framesOut == 0) {
-                    const short* d = (const short*)acc;
+                    const short* d = (const short*)framePtr;
                     printf("pcm[0..7] = %d %d %d %d %d %d %d %d\n",
                            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
                 }
-                memcpy(sbc.as16PcmBuffer, acc, 512);
-                memmove(acc, acc + 512, (size_t)(accLen - 512));
-                accLen -= 512;
+                memcpy(sbc.as16PcmBuffer, framePtr, 512);
+                accPos += 512;
                 sbc.pu8Packet = sbcFrame;
-                //  ⚠ 编码器内部有个 ps16NextPcmBuffer，SBC_Encoder() 结尾会把它
-                //  往前挪 ch*blocks（为了一次编多帧）。我们是一次一帧，不重置的话
-                //  从第二帧起它就跑到缓冲区外，编出来的是越界的旧数据（实测连续
-                //  几帧字节完全相同）。
+                // SBC_Encoder 结束后会推进 ps16NextPcmBuffer，单帧编码前必须重置回缓冲起点
                 sbc.ps16NextPcmBuffer = sbc.as16PcmBuffer;
                 SBC_Encoder(&sbc);
                 if (sbc.u16PacketLength > 0) {
@@ -1083,10 +1307,9 @@ int main(int argc, char** argv)
                 continue;
             }
 
-            rc = ldacBT_encode(hLdac, acc, &inLen, enc, &streamSz, &frameNum);
+            rc = ldacBT_encode(hLdac, framePtr, &inLen, enc, &streamSz, &frameNum);
             if (rc != 0) Die("ldacBT_encode", (unsigned long)ldacBT_get_error_code(hLdac));
-            memmove(acc, acc + inLen, (size_t)(accLen - inLen));
-            accLen -= inLen;
+            accPos += inLen;
 
             if (streamSz > 0) {
                 RtpAppend(&snd, enc, streamSz, frameNum);
@@ -1094,27 +1317,30 @@ int main(int argc, char** argv)
             }
             if (g_stop) break;
         }
+        /* 有效数据消费完毕后重置游标 */
+        if (accPos == accLen) {
+            accPos = 0;
+            accLen = 0;
+        }
     }
 
-    /* 冲刷编码器内部缓冲 */
-    for (i = 0; i < 32 && !useAac; i++) {
-        int inLen = 0, streamSz = 0, frameNum = 0;
-        if (ldacBT_encode(hLdac, NULL, &inLen, enc, &streamSz, &frameNum) != 0
-            || streamSz <= 0)
-            break;
-        RtpAppend(&snd, enc, streamSz, frameNum);
-        framesOut += frameNum;
+    /* 冲刷 LDAC 编码器内部残留帧 */
+    if (!useAac && !useSbc && !latmMode && hLdac != NULL) {
+        for (i = 0; i < 32; i++) {
+            int inLen = 0, streamSz = 0, frameNum = 0;
+            if (ldacBT_encode(hLdac, NULL, &inLen, enc, &streamSz, &frameNum) != 0
+                || streamSz <= 0)
+                break;
+            RtpAppend(&snd, enc, streamSz, frameNum);
+            framesOut += frameNum;
+        }
     }
     RtpFlush(&snd);
 
-    //  ⚠ RtpFlush 只是**入队**，PacketsSent 数的也是入队数。发送线程按样本时间轴
-    //  一包一包往外放，队列里最多积压 256 包（AAC 一包一帧 ≈ 5 秒）。
-    //  原来这里直接 Sleep(80) 就把线程停了 —— 5 秒音频实际只出去一百多毫秒，
-    //  听感就是"一小段/干脆没声音"，极易误判成编解码器坏了（2026-11-09 踩过）。
-    //  测试模式必须等队列真的放空。
-    if (wavMode || latmMode) {
+    // 离线回放模式需等待发送队列完全排空后再退出
+    if ((wavMode || latmMode) && !g_stop) {
         int waited = 0;
-        while (g_QH != g_QT && waited < 20000) { Sleep(5); waited += 5; }
+        while (QueuedCount() > 0 && waited < 20000 && !g_stop) { Sleep(5); waited += 5; }
         printf("drained in %d ms\n", waited);
     }
 
@@ -1126,16 +1352,30 @@ int main(int argc, char** argv)
                secs > 0 ? (double)snd.BytesSent * 8.0 / secs / 1000.0 : 0.0, secs);
     } else {
         printf("\n=== stopped ===\n");
-        printf("frames=%lld queued=%lld sent=%ld bytes=%lld\n",
-               framesOut, snd.PacketsSent, (long)g_SentOk, snd.BytesSent);
+        printf("frames=%lld queued=%lld sent=%ld dropped=%ld bytes=%lld\n",
+               framesOut, snd.PacketsSent, (long)g_SentOk, (long)g_DroppedPkts, snd.BytesSent);
     }
 
-    g_QStop = 1; Sleep(80);                 // 先停发送线程，再关设备
-    ldacBT_close_handle(hLdac);
-    ldacBT_free_handle(hLdac);
-    DeviceIoControl(hDev, IOCTL_LDAC_STOP, NULL, 0, NULL, 0, &bytesRet, NULL);
+    g_QStop = 1;
+    WakeAllConditionVariable(&g_QNotEmpty);
+    if (hSendThread) { WaitForSingleObject(hSendThread, 3000); CloseHandle(hSendThread); }
+    g_CapStop = 1;
+    WakeAllConditionVariable(&g_CapNotEmpty);
+    if (hCapThread) { WaitForSingleObject(hCapThread, 2000); CloseHandle(hCapThread); }
+    if (timerBoosted) timeEndPeriod(1);
+
+    if (aac != NULL) AacLatmClose(aac);
+    if (hLdac != NULL) {
+        ldacBT_close_handle(hLdac);
+        ldacBT_free_handle(hLdac);
+    }
+    // 仅在内核托管 AVDTP 且正常退出时发送 STOP，异常重启时保留现有蓝牙链路
+    if (g_MediaSlot == 0 && !g_CapFatal && !g_SendFatal) {
+        DeviceIoControl(hDev, IOCTL_LDAC_STOP, NULL, 0, NULL, 0, &bytesRet, NULL);
+    }
     CloseHandle(hDev);
-    g_CapStop = 1; Sleep(60); WasapiStop(cap);
+    if (cap != NULL) WasapiStop(cap);
     free(wav.pcm);
-    return 0;
+    if (g_Log != NULL) { fclose(g_Log); g_Log = NULL; }
+    return g_SendFatal ? 3 : (g_CapFatal ? 2 : 0);
 }
